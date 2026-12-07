@@ -11,6 +11,7 @@ from apsg import *
 
 
 def main():
+    """Start an interactive shell with ``from apsg import *`` (``iapsg``)."""
     vars = globals().copy()
     vars.update(locals())
     banner = [

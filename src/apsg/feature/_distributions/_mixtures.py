@@ -222,18 +222,20 @@ class BinghamMixture(OrientationDistribution):
             result = _em(X, w, k, seeds, tol, max_iter, min_count)
             if result is None:
                 continue
-            converged_starts += result[3]
+            _, loglik, _, converged = result
+            converged_starts += converged
             # a converged start beats an unconverged one, then likelihood
-            if best is None or (result[3], result[1]) > (best[3], best[1]):
+            if best is None or (converged, loglik) > (best[3], best[1]):
                 best = result
         if best is None:
             raise ValueError(
                 f"Cannot fit a mixture of {k} Bingham distributions: no start "
                 "gave components with enough data (try fewer components)"
             )
-        comps, loglik, iterations, converged = best
-        order = np.argsort([-p for p in comps[1]])
-        mixture = cls([comps[0][i] for i in order], np.asarray(comps[1])[order])
+
+        (components, proportions), loglik, iterations, converged = best
+        order = np.argsort([-p for p in proportions])  # heaviest component first
+        mixture = cls([components[i] for i in order], np.asarray(proportions)[order])
         mixture.fit_info = FitInfo(
             n=n,
             method="em",

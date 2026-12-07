@@ -146,6 +146,34 @@ class ClusterSet:
         return type(self.data)([group.R() for group in self.groups])
 
 
+def _group_statistics(group, level, weights):
+    """Fisher and Bingham columns of a cluster, NaN where they cannot be had."""
+    nan = float("nan")
+    columns = dict.fromkeys(
+        ("fisher_kappa", "fisher_k", "cone", "gamma_major", "gamma_minor"), nan
+    )
+    if len(group) >= 2:
+        try:
+            fisher = group._fisher_statistics(level, weights=weights)
+            columns.update(
+                fisher_kappa=float(fisher["kappa"]),
+                fisher_k=float(fisher["k"]),
+                cone=float(fisher["alpha"]),
+            )
+        except ValueError:
+            pass
+    if len(group) >= 5:
+        try:
+            bingham = group.bingham_statistics(level, weights=weights)
+            columns.update(
+                gamma_major=float(bingham["gamma"][0]),
+                gamma_minor=float(bingham["gamma"][1]),
+            )
+        except ValueError:
+            pass
+    return columns
+
+
 class BinghamClusters:
     """Clusters of axes found by a mixture of Bingham distributions.
 
@@ -247,6 +275,25 @@ class BinghamClusters:
             )
         return out
 
+    def _effective_size(self, k):
+        """Kish effective size of cluster `k`: memberships times data weights."""
+        member = self.responsibilities[:, k]
+        if self.weights is not None:
+            member = member * self.weights
+        total = member.sum()
+        if total <= 0:
+            return float("nan")
+        return float(total**2 / np.sum(member**2))
+
+    def _group_weights(self, k):
+        """Data weights of the members of cluster `k`, None if unusable."""
+        if self.weights is None:
+            return None
+        weights = self.weights[self.idx == k]
+        if len(weights) and weights.sum() <= 0:
+            return None
+        return weights
+
     def table(self, level=0.95, notation=None):
         """Parameters of every cluster as flat records, e.g. for a DFN generator.
 
@@ -271,76 +318,29 @@ class BinghamClusters:
             confidence ellipse) and ``level``. Values that need more data than
             a cluster has (2 for the Fisher values, 5 for the ellipse) are NaN.
         """
-        nan = float("nan")
         feature_cls = self.data.__feature_class__
-        w_all = self.weights if self.weights is not None else None
         rows = []
         with _notation_context(notation):
-            for k, (weight, comp, group) in enumerate(
+            for k, (weight, component, group) in enumerate(
                 zip(self.mixture.weights, self.mixture.components, self.groups)
             ):
-                mean = np.asarray(comp.mean, dtype=float)
-                member = self.responsibilities[:, k]
-                if w_all is not None:
-                    member = member * w_all
-                total = member.sum()
-                n_eff = float(total**2 / np.sum(member**2)) if total > 0 else nan
-                wk = None if w_all is None else w_all[self.idx == k]
-                if wk is not None and len(wk) and wk.sum() <= 0:
-                    wk = None
-                row = dict.fromkeys(
-                    (
-                        "fisher_kappa",
-                        "fisher_k",
-                        "cone",
-                        "gamma_major",
-                        "gamma_minor",
-                    ),
-                    nan,
-                )
-                if len(group) >= 2:
-                    try:
-                        fs = group._fisher_statistics(level, weights=wk)
-                        row.update(
-                            fisher_kappa=float(fs["kappa"]),
-                            fisher_k=float(fs["k"]),
-                            cone=float(fs["alpha"]),
-                        )
-                    except ValueError:
-                        pass
-                if len(group) >= 5:
-                    try:
-                        bs = group.bingham_statistics(level, weights=wk)
-                        row.update(
-                            gamma_major=float(bs["gamma"][0]),
-                            gamma_minor=float(bs["gamma"][1]),
-                        )
-                    except ValueError:
-                        pass
-                azi, inc = feature_cls(mean).geo
+                mean = np.asarray(component.mean, dtype=float)
+                azimuth, inclination = feature_cls(mean).geo
                 trend, plunge = Lineation(mean).geo
+                statistics = _group_statistics(group, level, self._group_weights(k))
                 rows.append(
                     {
                         "set": k,
                         "weight": float(weight),
                         "n": len(group),
-                        "n_eff": n_eff,
-                        "mean_azimuth": float(azi),
-                        "mean_inclination": float(inc),
+                        "n_eff": self._effective_size(k),
+                        "mean_azimuth": float(azimuth),
+                        "mean_inclination": float(inclination),
                         "pole_trend": float(trend),
                         "pole_plunge": float(plunge),
-                        "kappa_major": float(comp.kappa_major),
-                        "kappa_minor": float(comp.kappa_minor),
-                        **{
-                            key: row[key]
-                            for key in (
-                                "fisher_kappa",
-                                "fisher_k",
-                                "cone",
-                                "gamma_major",
-                                "gamma_minor",
-                            )
-                        },
+                        "kappa_major": float(component.kappa_major),
+                        "kappa_minor": float(component.kappa_minor),
+                        **statistics,
                         "level": float(level),
                     }
                 )
@@ -414,8 +414,10 @@ def _dispersion(group):
 
 
 def angle_metric(u, v):
+    """Angle between two unit vectors, in degrees."""
     return np.degrees(np.arccos(np.dot(u, v)))
 
 
 def angle_metric_axial(u, v):
+    """Angle between two unit axes (sign ignored), in degrees."""
     return np.degrees(np.arccos(np.abs(np.dot(u, v))))

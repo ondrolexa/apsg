@@ -49,6 +49,58 @@ def _finite_float(text):
     return value
 
 
+def _read_csv_rows(filename, delimiter):
+    """Non-empty rows as ``(line number, fields)`` and whether there is a header."""
+    with open(filename, newline="") as csvfile:
+        sample = csvfile.read(1024)
+        csvfile.seek(0)
+        if not sample.strip():
+            raise ValueError(f"CSV file {filename} is empty")
+
+        reader_options = {"delimiter": delimiter}
+        if delimiter is None:
+            try:
+                # only common delimiters, so binary junk isn't read as a header
+                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t |")
+            except csv.Error:
+                raise ValueError(
+                    f"Can't detect the CSV dialect of {filename}, give the delimiter"
+                ) from None
+            reader_options = {"dialect": dialect}
+
+        try:
+            has_header = csv.Sniffer().has_header(sample)
+        except csv.Error:
+            # e.g. a single column: a header is a first line that is not numbers
+            first = next(csv.reader([sample.splitlines()[0]], delimiter=delimiter))
+            has_header = not all(_is_number(field) for field in first)
+
+        reader = csv.reader(csvfile, **reader_options)
+        try:
+            rows = [(reader.line_num, row) for row in reader if row]
+        except csv.Error as err:
+            raise ValueError(f"Can't read CSV file {filename}: {err}") from None
+    return rows, has_header
+
+
+def _header_indexes(filename, header, cols):
+    """Positions of the columns `cols`, given as names or indexes."""
+    indexes = []
+    for col in cols:
+        if isinstance(col, int):
+            indexes.append(col)
+        elif col in header:
+            indexes.append(header.index(col))
+        else:
+            raise ValueError(f"No column {col!r} in CSV file header {header}.")
+    if max(indexes) >= len(header):
+        raise ValueError(
+            f"The header of {filename} has {len(header)} columns, column "
+            f"{max(indexes)} (from 0) is needed"
+        )
+    return indexes
+
+
 def _read_csv_columns(filename, cols, delimiter=None, convert=_finite_float):
     """Return the selected columns of a CSV file, as tuples of values.
 
@@ -58,71 +110,39 @@ def _read_csv_columns(filename, cols, delimiter=None, convert=_finite_float):
     or one callable per column. Malformed files and values raise
     ``ValueError`` naming the file and line.
     """
-    converters = convert if isinstance(convert, tuple) else (convert,) * len(cols)
-    with open(filename, newline="") as csvfile:
-        sample = csvfile.read(1024)
-        csvfile.seek(0)
-        if not sample.strip():
-            raise ValueError(f"CSV file {filename} is empty")
-        try:
-            # only common delimiters, so binary junk isn't read as a header line
-            dialect = (
-                csv.Sniffer().sniff(sample, delimiters=",;\t |")
-                if delimiter is None
-                else None
-            )
-        except csv.Error:
-            raise ValueError(
-                f"Can't detect the CSV dialect of {filename}, give the delimiter"
-            ) from None
-        try:
-            has_header = csv.Sniffer().has_header(sample)
-        except csv.Error:
-            # e.g. a single column: a header is a first line that is not numbers
-            first = next(csv.reader([sample.splitlines()[0]], delimiter=delimiter))
-            has_header = not all(_is_number(field) for field in first)
-        if dialect is not None:
-            reader = csv.reader(csvfile, dialect=dialect)
-        else:
-            reader = csv.reader(csvfile, delimiter=delimiter)
-        try:
-            rows = [(reader.line_num, row) for row in reader if row]
-        except csv.Error as err:
-            raise ValueError(f"Can't read CSV file {filename}: {err}") from None
+    if isinstance(convert, tuple):
+        converters = convert
+    else:
+        converters = (convert,) * len(cols)
+    rows, has_header = _read_csv_rows(filename, delimiter)
+
     if has_header:
         header = [name.strip() for name in rows[0][1]]
         rows = rows[1:]
-        idx = []
-        for col in cols:
-            if isinstance(col, int):
-                idx.append(col)
-            elif col in header:
-                idx.append(header.index(col))
-            else:
-                raise ValueError(f"No column {col!r} in CSV file header {header}.")
-        if max(idx) >= len(header):
-            raise ValueError(
-                f"The header of {filename} has {len(header)} columns, column "
-                f"{max(idx)} (from 0) is needed"
-            )
+        indexes = _header_indexes(filename, header, cols)
     elif all(isinstance(col, int) for col in cols):
-        idx = list(cols)
+        indexes = list(cols)
     else:
         raise ValueError("No header line in CSV file, columns must be indexes.")
+
     values = []
     for line, row in rows:
-        if max(idx) >= len(row):
+        if max(indexes) >= len(row):
             raise ValueError(
                 f"Line {line} of {filename} has {len(row)} columns, column "
-                f"{max(idx)} (from 0) is needed"
+                f"{max(indexes)} (from 0) is needed"
             )
         try:
-            values.append(
-                tuple(f(row[i].strip()) for f, i in zip(converters, idx, strict=True))
+            converted = tuple(
+                convert_field(row[i].strip())
+                for convert_field, i in zip(converters, indexes, strict=True)
             )
         except ValueError as err:
             raise ValueError(f"Line {line} of {filename}: {err}") from None
-    return [tuple(column) for column in zip(*values, strict=True)] or [()] * len(cols)
+        values.append(converted)
+
+    columns = [tuple(column) for column in zip(*values, strict=True)]
+    return columns or [()] * len(cols)
 
 
 class FeatureSet:
@@ -172,6 +192,7 @@ class FeatureSet:
             )
 
     def attrs(self):
+        """Attributes of the items as a ``DataFrame``."""
         import pandas as pd
 
         return pd.DataFrame([item._attrs for item in self.data])

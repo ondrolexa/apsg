@@ -192,6 +192,7 @@ __all__ = (
 
 
 def feature_from_json(obj_json):
+    """Rebuild a feature, set or distribution from its ``to_json`` dict."""
     if not isinstance(obj_json, dict) or "datatype" not in obj_json:
         raise TypeError("JSON of a feature must be a dict with a 'datatype' key")
     datatype = obj_json["datatype"]

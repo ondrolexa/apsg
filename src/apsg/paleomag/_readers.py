@@ -19,6 +19,8 @@ from apsg.paleomag._specimen import (
     _agico_orientation,
     _check_geometry,
     _dir,
+    _direction_or_none,
+    _first_line_numbers,
     _float,
     _read_lines,
     _spin,
@@ -100,67 +102,98 @@ def _jr6_treatment(text, demag):
 
 def _jr6(source, demag=None):
     """Read an AGICO JR6 file: several specimens, 80 columns per measurement."""
-    rows = []
-    bad = []
-    for i, ln in enumerate(_read_lines(source), start=1):
-        if not ln.strip():
+    rows, bad_lines = [], []
+    for line_number, line in enumerate(_read_lines(source), start=1):
+        if not line.strip():
             continue
-        if re.fullmatch(r"C[A-Z][A-Z0-9]*", ln[10:18].strip().upper()):
+        if re.fullmatch(r"C[A-Z][A-Z0-9]*", line[10:18].strip().upper()):
             continue  # a component (CA, CB, ...) row written by Remasoft, not a step
         try:
-            if len(ln.rstrip()) < 64:
-                raise ValueError("line too short")
-            xyz = [float(ln[a : a + 6]) for a in (18, 24, 30)]
-            exp = int(ln[36:40])
-            az, dip, faz, fdip = (float(ln[a : a + 4]) for a in (40, 44, 48, 52))
-            p = [int(ln[a : a + 3]) for a in (64, 67, 70, 73)]
-            kind, level = _jr6_treatment(ln[10:18], demag)
+            rows.append(_jr6_row(line, demag))
         except _NeedsDemag:
             raise
         except ValueError:
-            bad.append(i)
-            continue
-        rows.append((ln[:10].strip(), kind, level, xyz, exp, az, dip, faz, fdip, p))
-    if bad:
-        shown = ", ".join(map(str, bad[:3])) + (", ..." if len(bad) > 3 else "")
+            bad_lines.append(line_number)
+    if bad_lines:
         warnings.warn(
-            f"{source}: {len(bad)} malformed JR6 lines skipped (lines {shown})",
+            f"{source}: {len(bad_lines)} malformed JR6 lines skipped "
+            f"(lines {_first_line_numbers(bad_lines)})",
             stacklevel=3,
         )
     if not rows:
         raise ValueError(f"{source}: no JR6 data found")
-    specimens = []
-    for name, group in _by_name((r[0], r[1:]) for r in rows).items():
-        _, _, _, _, az, dip, faz, fdip, p = group[0]
-        azimuth, hade, spin, dipdir = _agico_orientation(
-            *p, az, dip, faz, source=source
-        )
-        steps, arm = [], []
-        for kind, level, xyz, exp, *_ in group:
-            M = _spin(Vector3(np.array(xyz) * 10.0**exp), spin)
-            if kind == "nrm":
-                label = "NRM"
-            elif kind == "thermal":
-                label = f"T{level:g}"
-            else:
-                label = f"M{level:03g}"
-            step = DemagStep(label, level, M, treatment=kind)
-            (arm if kind == "arm" else steps).append(step)
-        if len({st.treatment for st in steps} - {"nrm"}) <= 1:
-            steps.sort(key=lambda st: st.level)  # files may list the levels unsorted
-        specimens.append(
-            Specimen(
-                name=name,
-                steps=steps,
-                demag=demag or _demag_of(steps),
-                azimuth=azimuth,
-                hade=hade,
-                bedding=bedding_vector(dipdir, fdip),
-                arm=arm,
-                filename=None if hasattr(source, "read") else str(source),
-            )
-        )
-    return specimens
+
+    groups = _by_name((row["name"], row) for row in rows)
+    return [_jr6_specimen(name, group, source, demag) for name, group in groups.items()]
+
+
+def _jr6_row(line, demag):
+    """The fields of one JR6 measurement line; raises ValueError if malformed."""
+    if len(line.rstrip()) < 64:
+        raise ValueError("line too short")
+    xyz = [float(line[start : start + 6]) for start in (18, 24, 30)]
+    exponent = int(line[36:40])
+    # core azimuth and dip, bedding azimuth and dip
+    angles = [float(line[start : start + 4]) for start in (40, 44, 48, 52)]
+    codes = [int(line[start : start + 3]) for start in (64, 67, 70, 73)]
+    kind, level = _jr6_treatment(line[10:18], demag)
+    return {
+        "name": line[:10].strip(),
+        "kind": kind,
+        "level": level,
+        "moment": np.array(xyz) * 10.0**exponent,
+        "angles": angles,
+        "codes": codes,
+    }
+
+
+def _jr6_specimen(name, rows, source, demag):
+    """Build one specimen; its orientation is taken from the first row."""
+    core_azimuth, core_dip, bed_azimuth, bed_dip = rows[0]["angles"]
+    azimuth, hade, spin, dipdir = _agico_orientation(
+        *rows[0]["codes"], core_azimuth, core_dip, bed_azimuth, source=source
+    )
+
+    steps, arm = [], []
+    for row in rows:
+        kind, level = row["kind"], row["level"]
+        moment = _spin(Vector3(row["moment"]), spin)
+        step = DemagStep(_step_label(kind, level), level, moment, treatment=kind)
+        if kind == "arm":
+            arm.append(step)
+        else:
+            steps.append(step)
+
+    treatments = {step.treatment for step in steps} - {"nrm"}
+    if len(treatments) <= 1:
+        steps.sort(key=lambda step: step.level)  # files may list the levels unsorted
+
+    return Specimen(
+        name=name,
+        steps=steps,
+        demag=demag or _demag_of(steps),
+        azimuth=azimuth,
+        hade=hade,
+        bedding=bedding_vector(dipdir, bed_dip),
+        arm=arm,
+        filename=_filename_of(source),
+    )
+
+
+def _step_label(kind, level):
+    """Label of an NRM, thermal or AF (also ARM) step."""
+    if kind == "nrm":
+        return "NRM"
+    if kind == "thermal":
+        return f"T{level:g}"
+    return f"M{level:03g}"
+
+
+def _filename_of(source):
+    """`source` as a string, None for an open file object."""
+    if hasattr(source, "read"):
+        return None
+    return str(source)
 
 
 def _demag_of(steps):
@@ -177,8 +210,10 @@ _CIT_KINDS = {"NR": "nrm", "AF": "af", "TT": "thermal"}
 
 
 def _cit_specimen(path):
+    """Read one CIT specimen file."""
     lines = _read_lines(path)
-    lines = [ln for ln in lines if ln.strip()] if len(lines) < 2 else lines
+    if len(lines) < 2:
+        lines = [line for line in lines if line.strip()]
     if len(lines) < 3:
         raise ValueError(f"{path}: not a CIT specimen file")
     name = lines[0][4:13].strip() or Path(path).stem
@@ -186,45 +221,30 @@ def _cit_specimen(path):
     if len(head) < 5:
         raise ValueError(f"{path}: orientation line of a CIT file needs 5 numbers")
     _, core_strike, core_dip, bed_strike, bed_dip = (float(h) for h in head[:5])
+
     steps, geo, tilt, skipped = [], [], [], []
-    for i, ln in enumerate(lines[2:], start=3):
-        if not ln.strip():
+    for line_number, line in enumerate(lines[2:], start=3):
+        if not line.strip():
             continue
-        kind = _CIT_KINDS.get(ln[:2].upper())
-        if kind is None or len(ln) < 57:
-            skipped.append(i)
+        parsed = _cit_row(line)
+        if parsed is None:
+            skipped.append(line_number)
             continue
-        level = _float(ln[2:6].replace("M", " ").strip(), 0.0)
-        intensity = _float(ln[30:39])
-        dec, inc = _float(ln[45:51]), _float(ln[51:57])
-        if None in (intensity, dec, inc):
-            skipped.append(i)
-            continue
-        label = {"nrm": "NRM", "af": f"M{level:03g}", "thermal": f"T{level:g}"}[kind]
-        steps.append(
-            DemagStep(
-                label,
-                level,
-                Vector3(intensity * _G_TO_AM * _dir(dec, inc)),
-                treatment=kind,
-            )
-        )
-        pair = []
-        for a in (6, 24):
-            d, n = _float(ln[a : a + 6]), _float(ln[a + 6 : a + 12])
-            pair.append(None if None in (d, n) else _dir(d, n))
-        geo.append(pair[0])
-        tilt.append(pair[1])
+        step, printed_geo, printed_tilt = parsed
+        steps.append(step)
+        geo.append(printed_geo)
+        tilt.append(printed_tilt)
+
     if skipped:
-        shown = ", ".join(map(str, skipped[:3])) + (", ..." if len(skipped) > 3 else "")
         warnings.warn(
             f"{path}: {len(skipped)} lines are not CIT data lines and were "
-            f"skipped (lines {shown})",
+            f"skipped (lines {_first_line_numbers(skipped)})",
             stacklevel=4,
         )
     if not steps:
         raise ValueError(f"{path}: no CIT data lines found")
-    spec = Specimen(
+
+    specimen = Specimen(
         name=name,
         steps=steps,
         demag=_demag_of(steps),
@@ -233,8 +253,29 @@ def _cit_specimen(path):
         bedding=bedding_vector((bed_strike + 90) % 360, bed_dip),
         filename=str(path),
     )
-    _check_geometry(spec, geo, tilt, path)
-    return spec
+    _check_geometry(specimen, geo, tilt, path)
+    return specimen
+
+
+def _cit_row(line):
+    """``(step, geographic, tilt-corrected)`` of a data line, None if it is not one."""
+    kind = _CIT_KINDS.get(line[:2].upper())
+    if kind is None or len(line) < 57:
+        return None
+    level = _float(line[2:6].replace("M", " ").strip(), 0.0)
+    intensity = _float(line[30:39])
+    dec, inc = _float(line[45:51]), _float(line[51:57])
+    if intensity is None or dec is None or inc is None:
+        return None
+
+    moment = Vector3(intensity * _G_TO_AM * _dir(dec, inc))
+    step = DemagStep(_step_label(kind, level), level, moment, treatment=kind)
+    printed = []
+    for column in (6, 24):  # geographic, then tilt-corrected direction
+        printed_dec = _float(line[column : column + 6])
+        printed_inc = _float(line[column + 6 : column + 12])
+        printed.append(_direction_or_none(printed_dec, printed_inc))
+    return step, printed[0], printed[1]
 
 
 def _cit(source):
@@ -302,7 +343,7 @@ def _combine_tray(rows, protocol, source):
         warnings.warn(
             f"{source}: {len(rows)} lines do not fit the {protocol!r} protocol "
             f"(groups of {size}); the last incomplete group is dropped",
-            stacklevel=3,
+            stacklevel=4,
         )
     for i in range(0, len(rows) - size + 1, size):
         group = rows[i : i + size]
@@ -328,9 +369,32 @@ def _combine_tray(rows, protocol, source):
     return out
 
 
-def _twog_kind(cells, cell, text):
+class _TwoGRow:
+    """One line of a 2G file, with its values looked up by column name."""
+
+    def __init__(self, line_number, line, columns):
+        self.line_number = line_number
+        self._cells = line.split("\t")
+        self._columns = columns
+
+    def text(self, name):
+        """The cell as text, empty if the file lacks the column."""
+        index = self._columns.get(name.lower())
+        if index is None or index >= len(self._cells):
+            return ""
+        return self._cells[index].strip().strip('"')
+
+    def number(self, name):
+        """The cell as a number, None if missing or NA."""
+        value = self.text(name)
+        if value.upper() in ("", "NA"):
+            return None
+        return _float(value)
+
+
+def _twog_kind(row):
     """Treatment kind of a 2G row: the column, else the first filled field."""
-    kind = _TWOG_TREATMENTS.get(text(cells, "Treatment Type").lower())
+    kind = _TWOG_TREATMENTS.get(row.text("Treatment Type").lower())
     if kind:
         return kind
     for column, name in (
@@ -340,29 +404,43 @@ def _twog_kind(cells, cell, text):
         ("AF Z", "af"),
         ("Temp C", "thermal"),
     ):
-        if cell(cells, column) is not None:
+        if row.number(column) is not None:
             return name
     return "nrm"
 
 
-def _twog_step(kind, M, k, cells, cell):
-    """The ``DemagStep`` of a 2G row of the given treatment kind."""
-    af = next((v for v in (cell(cells, f"AF {a}") for a in "ZXY") if v is not None), 0)
+def _twog_af_field(row):
+    """The first filled AF field (Z, X, Y) in Oe, 0 if none."""
+    for axis in "ZXY":
+        field = row.number(f"AF {axis}")
+        if field is not None:
+            return field
+    return 0
+
+
+def _twog_step(row, moment):
+    """The ``DemagStep`` of a 2G row with the measured `moment`."""
+    kind = _twog_kind(row)
+    k = row.number("MS corr")
     if kind == "thermal":
-        temp = cell(cells, "Temp C") or 0.0
-        return DemagStep(f"T{temp:g}", temp, M, k=k, treatment=kind)
+        temp = row.number("Temp C") or 0.0
+        return DemagStep(f"T{temp:g}", temp, moment, k=k, treatment=kind)
     if kind == "af":
-        level = af * _OE_TO_MT
-        return DemagStep(f"M{level:03g}", level, M, k=k, treatment=kind)
+        level = _twog_af_field(row) * _OE_TO_MT
+        return DemagStep(f"M{level:03g}", level, moment, k=k, treatment=kind)
     if kind == "irm":
-        field = (cell(cells, "IRM Gauss") or 0.0) * _OE_TO_MT
-        return DemagStep(f"IRM{field:g}", field, M, k=k, treatment=kind, field=field)
+        field = (row.number("IRM Gauss") or 0.0) * _OE_TO_MT
+        return DemagStep(
+            f"IRM{field:g}", field, moment, k=k, treatment=kind, field=field
+        )
     if kind == "arm":
-        level = af * _OE_TO_MT
-        bias = cell(cells, "ARM Gauss")
+        level = _twog_af_field(row) * _OE_TO_MT
+        bias = row.number("ARM Gauss")
         field = None if bias is None else bias * _OE_TO_MT
-        return DemagStep(f"ARM{level:g}", level, M, k=k, treatment=kind, field=field)
-    return DemagStep("NRM", 0.0, M, k=k, treatment="nrm")
+        return DemagStep(
+            f"ARM{level:g}", level, moment, k=k, treatment=kind, field=field
+        )
+    return DemagStep("NRM", 0.0, moment, k=k, treatment="nrm")
 
 
 def _twog(source, moment="polar", protocol="normal", demag=None):
@@ -380,116 +458,158 @@ def _twog(source, moment="polar", protocol="normal", demag=None):
         raise ValueError(f"moment must be 'polar' or 'cartesian', not {moment!r}")
     if protocol not in _TWOG_PROTOCOLS:
         raise ValueError(f"protocol must be one of {_TWOG_PROTOCOLS}, not {protocol!r}")
-    lines = [ln for ln in _read_lines(source) if ln.strip()]
+    rows = _twog_rows(source)
+
+    is_continuous = False
+    keyed_rows = []  # (specimen key, (row, moment or None))
+    for row in rows:
+        if "continuous" in row.text("Meas. type").lower():
+            is_continuous = True
+            _check_continuous_options(source, moment, protocol)
+        measured = _twog_moment(row, moment)
+        section = row.text("Sample ID")
+        depth = None
+        if is_continuous:
+            # one specimen per position along the core
+            depth = row.number("Depth")
+            if depth is None:
+                depth = row.number("Position")
+        keyed_rows.append(((section, depth), (row, measured)))
+
+    return [
+        _twog_specimen(
+            section,
+            depth,
+            group,
+            source=source,
+            protocol=protocol,
+            demag=demag,
+            is_continuous=is_continuous,
+        )
+        for (section, depth), group in _by_name(keyed_rows).items()
+    ]
+
+
+def _twog_rows(source):
+    """The data lines of a 2G file."""
+    lines = [line for line in _read_lines(source) if line.strip()]
     if len(lines) < 2:
         raise ValueError(f"{source}: not a 2G file")
-    cols = {c.strip().strip('"').lower(): i for i, c in enumerate(lines[0].split("\t"))}
-    if "sample id" not in cols:
+    columns = {
+        name.strip().strip('"').lower(): index
+        for index, name in enumerate(lines[0].split("\t"))
+    }
+    if "sample id" not in columns:
         raise ValueError(f"{source}: no 'Sample ID' column, is this a 2G file?")
+    return [
+        _TwoGRow(line_number, line, columns)
+        for line_number, line in enumerate(lines[1:], start=2)
+    ]
 
-    def text(cells, name):
-        i = cols.get(name.lower())
-        return cells[i].strip().strip('"') if i is not None and i < len(cells) else ""
 
-    def cell(cells, name):
-        v = text(cells, name)
-        return None if v.upper() in ("", "NA") else _float(v)
-
-    rows = []  # (line number, cells, key, moment or None)
-    continuous = False
-    for n, ln in enumerate(lines[1:], start=2):
-        cells = ln.split("\t")
-        if "continuous" in text(cells, "Meas. type").lower():
-            continuous = True
-            if moment != "polar":
-                raise ValueError(
-                    f"{source}: continuous (long core) 2G files are read with "
-                    "moment='polar' (the sensor response is not modelled)"
-                )
-            if protocol != "normal":
-                raise ValueError(f"{source}: tray protocols are for discrete samples")
-        M = None
-        if moment == "polar":
-            mag = cell(cells, "Intensity")
-            dec = cell(cells, "Declination: Unrotated")
-            inc = cell(cells, "Inclination: Unrotated")
-            if None not in (mag, dec, inc):
-                M = Vector3(mag * _G_TO_AM * _dir(dec, inc))
-        else:
-            vol = cell(cells, "Volume") or 10.8
-            for tag in ("corr", "mean"):
-                xyz = [cell(cells, f"{a} {tag}") for a in "XYZ"]
-                if None not in xyz:
-                    M = Vector3(np.array(xyz) * _G_TO_AM / vol)
-                    break
-        key = text(cells, "Sample ID")
-        if continuous:
-            # one specimen per position along the core: (section, depth)
-            depth = cell(cells, "Depth")
-            depth = cell(cells, "Position") if depth is None else depth
-            key = (key, depth)
-        rows.append((n, cells, key, M))
-
-    specimens = []
-    for key, group in _by_name((r[2], r) for r in rows).items():
-        sample, depth = key if continuous else (key, None)
-        measured = [(r, r[3]) for r in group if r[3] is not None]
-        if protocol != "normal":
-            measured = _combine_tray(measured, protocol, source)
-        steps, arm, irm, geo, tilt = [], [], [], [], []
-        numbers = []  # line number of each entry of steps, arm and irm
-        for r, M in measured:
-            kind = _twog_kind(r[1], cell, text)
-            step = _twog_step(kind, M, cell(r[1], "MS corr"), r[1], cell)
-            {"arm": arm, "irm": irm}.get(kind, steps).append(step)
-            numbers.append((r[0], kind, step))
-            if kind not in ("arm", "irm"):
-                pair = []
-                for tag in ("Sample", "Formation"):
-                    d = cell(r[1], f"Declination: {tag} Rotated")
-                    i = cell(r[1], f"Inclination: {tag} Rotated")
-                    pair.append(None if None in (d, i) else _dir(d, i))
-                geo.append(pair[0])
-                tilt.append(pair[1])
-        # a susceptibility-only line belongs to the step measured before it
-        for r in group:
-            k = cell(r[1], "MS corr")
-            if r[3] is not None or k is None:
-                continue
-            before = [e for e in numbers if e[0] < r[0] and e[2].k is None]
-            if before:
-                old = before[-1][2]
-                new = replace(old, k=k)
-                for lst in (steps, arm, irm):
-                    if old in lst:
-                        lst[lst.index(old)] = new
-                numbers[numbers.index(before[-1])] = (before[-1][0], before[-1][1], new)
-        first = group[0][1]
-        az, dip = cell(first, "Sample Azimiuth"), cell(first, "Sample Dip")
-        faz, fdip = cell(first, "Formation Dip Azimuth"), cell(first, "Formation Dip")
-        vol = next((v for v in (cell(r[1], "Volume") for r in group) if v), None)
-        spec = Specimen(
-            name=sample if depth is None else f"{sample}_{depth:g}",
-            site=sample if continuous else "",
-            depth=depth,
-            steps=steps,
-            demag=demag or _demag_of(steps),
-            azimuth=(az or 0.0) % 360,
-            hade=0.0 if dip is None else 90.0 - dip,
-            bedding=(
-                bedding_vector(faz, fdip)
-                if None not in (faz, fdip)
-                else Vector3(0.0, 0.0, -1.0)
-            ),
-            volume=None if vol is None else vol * 1e-6,
-            arm=arm,
-            irm=irm,
-            filename=None if hasattr(source, "read") else str(source),
+def _check_continuous_options(source, moment, protocol):
+    if moment != "polar":
+        raise ValueError(
+            f"{source}: continuous (long core) 2G files are read with "
+            "moment='polar' (the sensor response is not modelled)"
         )
-        if protocol == "normal" and None not in (az, dip):
-            _check_geometry(spec, geo, tilt, source)
-        specimens.append(spec)
-    return specimens
+    if protocol != "normal":
+        raise ValueError(f"{source}: tray protocols are for discrete samples")
+
+
+def _twog_moment(row, moment):
+    """Magnetization of a row in A/m, None for a line without a measurement."""
+    if moment == "polar":
+        intensity = row.number("Intensity")
+        dec = row.number("Declination: Unrotated")
+        inc = row.number("Inclination: Unrotated")
+        if intensity is None or dec is None or inc is None:
+            return None
+        return Vector3(intensity * _G_TO_AM * _dir(dec, inc))
+
+    volume = row.number("Volume") or 10.8  # cm3, the standard core specimen
+    for tag in ("corr", "mean"):
+        xyz = [row.number(f"{axis} {tag}") for axis in "XYZ"]
+        if None not in xyz:
+            return Vector3(np.array(xyz) * _G_TO_AM / volume)
+    return None
+
+
+def _attach_susceptibility(entries, group):
+    """Give each susceptibility-only line to the step measured before it.
+
+    `entries` are ``[line number, step]`` lists, updated in place.
+    """
+    for row, moment in group:
+        k = row.number("MS corr")
+        if moment is not None or k is None:
+            continue
+        earlier = [
+            entry
+            for entry in entries
+            if entry[0] < row.line_number and entry[1].k is None
+        ]
+        if earlier:
+            earlier[-1][1] = replace(earlier[-1][1], k=k)
+
+
+def _twog_specimen(section, depth, group, *, source, protocol, demag, is_continuous):
+    """Build one specimen from its ``(row, moment)`` pairs."""
+    measured = [(row, moment) for row, moment in group if moment is not None]
+    if protocol != "normal":
+        measured = _combine_tray(measured, protocol, source)
+
+    entries = [[row.line_number, _twog_step(row, moment)] for row, moment in measured]
+    geo, tilt = [], []
+    for row, _ in measured:
+        if _twog_kind(row) in ("arm", "irm"):
+            continue
+        for printed, frame in ((geo, "Sample"), (tilt, "Formation")):
+            dec = row.number(f"Declination: {frame} Rotated")
+            inc = row.number(f"Inclination: {frame} Rotated")
+            printed.append(_direction_or_none(dec, inc))
+    _attach_susceptibility(entries, group)
+
+    # ARM and IRM acquisitions are not part of the demagnetization series
+    all_steps = [step for _, step in entries]
+    arm = [step for step in all_steps if step.treatment == "arm"]
+    irm = [step for step in all_steps if step.treatment == "irm"]
+    steps = [step for step in all_steps if step.treatment not in ("arm", "irm")]
+
+    first = group[0][0]
+    azimuth = first.number("Sample Azimiuth")  # sic, misspelt by the 2G software
+    dip = first.number("Sample Dip")
+    bed_azimuth = first.number("Formation Dip Azimuth")
+    bed_dip = first.number("Formation Dip")
+
+    bedding = Vector3(0.0, 0.0, -1.0)
+    if bed_azimuth is not None and bed_dip is not None:
+        bedding = bedding_vector(bed_azimuth, bed_dip)
+    volume = None
+    for row, _ in group:
+        if row.number("Volume"):
+            volume = row.number("Volume") * 1e-6  # cm3 to m3
+            break
+
+    specimen = Specimen(
+        name=section if depth is None else f"{section}_{depth:g}",
+        site=section if is_continuous else "",
+        depth=depth,
+        steps=steps,
+        demag=demag or _demag_of(steps),
+        azimuth=(azimuth or 0.0) % 360,
+        hade=0.0 if dip is None else 90.0 - dip,
+        bedding=bedding,
+        volume=volume,
+        arm=arm,
+        irm=irm,
+        filename=_filename_of(source),
+    )
+    is_oriented = azimuth is not None and dip is not None
+    if protocol == "normal" and is_oriented:
+        # reached through _twog and _read_specimens
+        _check_geometry(specimen, geo, tilt, source, stacklevel=4)
+    return specimen
 
 
 # format name -> reader returning a list of specimens

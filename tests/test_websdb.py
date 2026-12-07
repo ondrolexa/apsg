@@ -792,3 +792,21 @@ def test_tag_rename_and_delete(fake, project):
     result = session.tag_delete("new")
     assert result == {"updated": 1}
     assert session.folset()[0]._attrs["tags"] == []
+
+
+def test_update_pair_changes_only_given_values(fake, project):
+    site = fake.add_site(project["id"], "S1")
+    rock = fake.add_rock(project["id"], site["id"], "Default")
+    session = WebSDBSession(project=project["name"], token="tok", mode="rw")
+    pair = session.add_pair(rock["id"], Pair(120, 45, 120, 45))
+    fol_id, lin_id = pair._attrs["fol_id"], pair._attrs["lin_id"]
+
+    updated = session.update_pair(pair, finc=50, linc=50)
+    assert fake.geodata[fol_id]["value"]["args"] == pytest.approx([120, 50])
+    assert fake.geodata[lin_id]["value"]["args"] == pytest.approx([120, 50])
+    assert updated._attrs["site"] == "S1"
+    assert updated._attrs["rock"] == "Default"
+
+    session.update_pair(pair, tags=["y"])
+    assert fake.geodata[fol_id]["value"]["kwargs"]["tags"] == ["y"]
+    assert fake.geodata[lin_id]["value"]["kwargs"]["tags"] == ["y"]

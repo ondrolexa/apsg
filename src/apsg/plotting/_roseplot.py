@@ -124,6 +124,7 @@ class RosePlot:
         return cls.from_json(data)
 
     def init_figure(self):
+        """Create the figure of the plot."""
         self.fig = plt.figure(
             figsize=self._kwargs["figsize"],
             dpi=apsg_conf.dpi,
@@ -439,6 +440,7 @@ class RosePlot:
 
 
 def roseartist_from_json(obj_json):
+    """Rebuild a rose plot artist from its JSON dict."""
     args = tuple([feature_from_json(arg_json) for arg_json in obj_json["args"]])
     return getattr(RosePlotArtistFactory, obj_json["factory"])(
         *args, **obj_json["kwargs"]

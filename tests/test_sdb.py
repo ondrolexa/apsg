@@ -134,3 +134,50 @@ class TestReadMethods:
         with pytest.warns(UserWarning, match="Too big misfit"):
             pairs = db.getpairs(db.structype("S"), db.structype("L"))
         assert pairs.name == "S-L"
+
+
+def test_df_and_getset_filters_and_attributes(tmp_path):
+    db = SDBSession(str(tmp_path / "df.sdb"), create=True)
+    unit = db.unit("U1", description="")
+    site = db.site("A", x_coord=1.0, y_coord=2.0, unit=unit)
+    tag = db.tag("young", description="")
+    structype = db.structype("S9", description="", planar=1)
+    data = db.add_structdata(site, structype, 120, 45)
+    data.tags.append(tag)
+    db.commit()
+
+    plain = db.df("S9", site={"name": "A"})
+    assert plain.to_dict("records") == [
+        {
+            "site": "A",
+            "x_coord": 1.0,
+            "y_coord": 2.0,
+            "unit": "U1",
+            "structure": "S9",
+            "azi": 120.0,
+            "inc": 45.0,
+            "tags": "young",
+        }
+    ]
+    expanded = db.df("S9", apsg=True, expand_tags=True)
+    assert list(expanded.columns) == [
+        "site",
+        "x_coord",
+        "y_coord",
+        "unit",
+        "S9",
+        "young",
+    ]
+    assert expanded["S9"][0].geo == pytest.approx((120, 45))
+
+    stored = db.getset("S9", store=["site", "unit", "tags", "geo", "x_coord"])
+    assert stored.name == "S9"
+    assert stored[0]._attrs == {
+        "x_coord": 1.0,
+        "site": "A",
+        "unit": "U1",
+        "tags": "young",
+        "geo": (1.0, 2.0),
+    }
+    assert len(db.getset("S9", unit={"name": "none"})) == 0
+    db.close()

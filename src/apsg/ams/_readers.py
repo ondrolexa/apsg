@@ -250,6 +250,78 @@ def _page_foliation(lines):
     return None
 
 
+def _page_measurement(page, lines):
+    """The values a page must have; raises if it was cut off before them."""
+    azimuth = float(re.search(r"Azi\s+(\S+)", page).group(1))
+    dip = float(re.search(r"Dip\s+(\S+)", page).group(1))
+
+    # the tensor in specimen coordinates is the last three numbers of two rows
+    row = next(k for k, line in enumerate(lines) if line.startswith("Specimen"))
+    diagonal = _numbers(lines[row][8:])
+    off_diagonal = _numbers(lines[row + 1].split("I", 1)[1])
+    if len(diagonal) != 6 or len(off_diagonal) != 6:
+        raise ValueError
+
+    errors = []
+    for line in lines:
+        if line.startswith("+-"):
+            errors.extend(float(x) for x in _numbers(line[2:])[:3])
+
+    return {
+        "azimuth": azimuth,
+        "dip": dip,
+        "tensor": tensor_from_components(*diagonal[-3:], *off_diagonal[-3:]),
+        "susceptibility": _susceptibility_row(lines),
+        "errors": errors,
+        "foliation_lines": lines,
+    }
+
+
+def _page_orientation_code(page):
+    """The orientation parameters P1-P4 of a page, None if not printed."""
+    match = re.search(r"O\.P\.\s*:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", page)
+    if match is None:
+        return None
+    return tuple(int(group) for group in match.groups())
+
+
+def _page_specimen(specimen_name, page, measurement, code, site_name):
+    """Build the ``AMSSpecimen`` of a complete page."""
+    foliation = _page_foliation(measurement["foliation_lines"])
+    foliation_azimuth, foliation_dip, foliation_tag = foliation or (None, None, None)
+    azimuth, hade, spin, dipdir = _agico_orientation(
+        *code,
+        measurement["azimuth"],
+        measurement["dip"],
+        foliation_azimuth,
+        source=f"{site_name}: specimen {specimen_name}",
+    )
+
+    tensor = measurement["tensor"]
+    if spin:  # turn about the specimen z axis (arrow at 3 or 9 o'clock)
+        c, s = np.cos(np.radians(spin)), np.sin(np.radians(spin))
+        rotation = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+        tensor = rotation @ tensor @ rotation.T
+
+    susceptibility = measurement["susceptibility"]
+    errors = measurement["errors"]
+    return AMSSpecimen(
+        name=specimen_name,
+        tensor=tensor,
+        bulk=susceptibility["bulk"],
+        std_error=float(np.mean(errors)) if errors else None,
+        azimuth=azimuth,
+        hade=hade,
+        bedding=None if foliation is None else (dipdir, foliation_dip),
+        site=site_name,
+        meta={
+            "op": code,
+            **_page_meta(page, susceptibility),
+            "foliation_tag": foliation_tag,
+        },
+    )
+
+
 def read_sufar(source, name=None):
     """Read an AGICO SUFAR/SAFYR/SUSAR report (``.asc``) of one site (alias `read_asc`).
 
@@ -279,75 +351,30 @@ def read_sufar(source, name=None):
     """
     text, stem = _text(source)
     site = AMSSite(name=name or stem or "Default")
-    skipped = []
-    no_code = []
+    incomplete, without_code = [], []
     for page in text.split("\f"):
         if "ANISOTROPY OF SUSCEPTIBILITY" not in page:
             continue
         lines = page.splitlines()
-        sp = lines[0].split("ANISOTROPY")[0].strip()
+        specimen_name = lines[0].split("ANISOTROPY")[0].strip()
         try:
-            azi = float(re.search(r"Azi\s+(\S+)", page).group(1))
-            dip = float(re.search(r"Dip\s+(\S+)", page).group(1))
-            i = next(k for k, ln in enumerate(lines) if ln.startswith("Specimen"))
-            diag = _numbers(lines[i][8:])
-            off = _numbers(lines[i + 1].split("I", 1)[1])
-            if len(diag) != 6 or len(off) != 6:
-                raise ValueError
-            diag, off = diag[-3:], off[-3:]
-            susc = _susceptibility_row(lines)
-            errs = [
-                float(x)
-                for ln in lines
-                if ln.startswith("+-")
-                for x in _numbers(ln[2:])[:3]
-            ]
+            measurement = _page_measurement(page, lines)
         except (AttributeError, StopIteration, ValueError, IndexError):
-            skipped.append(sp)
+            incomplete.append(specimen_name)
             continue
-        op = re.search(r"O\.P\.\s*:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", page)
-        if op:
-            code = tuple(int(g) for g in op.groups())
-        else:
+        code = _page_orientation_code(page)
+        if code is None:
             code = (6, 0, 6, 0)
-            no_code.append(sp)
-        foliation = _page_foliation(lines)
-        azimuth, hade, spin, dipdir = _agico_orientation(
-            *code,
-            azi,
-            dip,
-            None if foliation is None else foliation[0],
-            source=f"{site.name}: specimen {sp}",
-        )
-        tensor = tensor_from_components(*diag, off[0], off[1], off[2])
-        if spin:
-            c, s = np.cos(np.radians(spin)), np.sin(np.radians(spin))
-            R = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
-            tensor = R @ tensor @ R.T
-        site.append(
-            AMSSpecimen(
-                name=sp,
-                tensor=tensor,
-                bulk=susc["bulk"],
-                std_error=float(np.mean(errs)) if errs else None,
-                azimuth=azimuth,
-                hade=hade,
-                bedding=None if foliation is None else (dipdir, foliation[1]),
-                site=site.name,
-                meta={
-                    "op": code,
-                    **_page_meta(page, susc),
-                    "foliation_tag": None if foliation is None else foliation[2],
-                },
-            )
-        )
-    if skipped:
+            without_code.append(specimen_name)
+        site.append(_page_specimen(specimen_name, page, measurement, code, site.name))
+
+    if incomplete:
         warnings.warn(
-            f"incomplete specimen pages skipped: {', '.join(skipped)}", stacklevel=2
+            f"incomplete specimen pages skipped: {', '.join(incomplete)}", stacklevel=2
         )
-    if no_code:
+    if without_code:
         warnings.warn(
-            f"no O.P. orientation code for {', '.join(no_code)}, assuming 6 0 6 0",
+            f"no O.P. orientation code for {', '.join(without_code)}, assuming 6 0 6 0",
             stacklevel=2,
         )
     if not len(site):
@@ -374,6 +401,60 @@ def _tensor_from_directions(L, F, dirs):
     return T
 
 
+def _anisoft_columns(header):
+    """Positions of the needed columns of an Anisoft table.
+
+    ``tensor`` is None for a tensor-less export, which then has ``directions``,
+    ``L`` and ``F``.
+    """
+    positions = {name.lower().replace(".", ""): i for i, name in enumerate(header)}
+
+    def find(*aliases):
+        for alias in aliases:
+            if alias in positions:
+                return positions[alias]
+        return None
+
+    columns = {"name": find("name", "specimen"), "bulk": find("km", "kmean")}
+    if columns["name"] is None:
+        raise ValueError("no Name or Specimen column, is this an Anisoft table?")
+
+    tensor = [find(component.lower()) for component in COMPONENTS]
+    if None not in tensor:
+        columns["tensor"] = tensor
+        return columns
+
+    directions = [
+        find(f"k{axis}{angle}", f"{long_name}_{angle}")
+        for axis, long_name in ((1, "kmax"), (2, "kint"), (3, "kmin"))
+        for angle in ("dec", "inc")
+    ]
+    lineation, foliation = find("l"), find("f")
+    if None in directions or lineation is None or foliation is None:
+        raise ValueError(
+            "the table has neither tensor columns nor directions with L, F"
+        )
+    columns.update(tensor=None, directions=directions, L=lineation, F=foliation)
+    return columns
+
+
+def _anisoft_values(parts, columns):
+    """Tensor and mean susceptibility of one table row."""
+    if columns["tensor"] is not None:
+        tensor = tensor_from_components(*(float(parts[i]) for i in columns["tensor"]))
+    else:
+        angles = [float(parts[i]) for i in columns["directions"]]
+        tensor = _tensor_from_directions(
+            float(parts[columns["L"]]),
+            float(parts[columns["F"]]),
+            list(zip(angles[::2], angles[1::2], strict=True)),
+        )
+    bulk = None
+    if columns["bulk"] is not None:
+        bulk = float(parts[columns["bulk"]])
+    return tensor, bulk
+
+
 def read_anisoft_table(source, name=None, frame="geographic", site=None):
     """Read a text table exported by Anisoft (one row per specimen).
 
@@ -398,65 +479,32 @@ def read_anisoft_table(source, name=None, frame="geographic", site=None):
         AMSSite or dict: the specimens (a dict by site if `site` is given).
     """
     text, stem = _text(source)
-    rows = [ln for ln in text.splitlines() if ln.strip()]
+    rows = [line for line in text.splitlines() if line.strip()]
     header = rows[0].split()
-    cols = {h.lower().replace(".", ""): i for i, h in enumerate(header)}
+    columns = _anisoft_columns(header)
 
-    def col(*names):
-        for n in names:
-            if n in cols:
-                return cols[n]
-        return None
-
-    iname = col("name", "specimen")
-    ikm = col("km", "kmean")
-    if iname is None:
-        raise ValueError("no Name or Specimen column, is this an Anisoft table?")
-    tensor_cols = [col(c.lower()) for c in COMPONENTS]
-    dir_cols = [
-        col(*n)
-        for n in (
-            ("k1dec", "kmax_dec"),
-            ("k1inc", "kmax_inc"),
-            ("k2dec", "kint_dec"),
-            ("k2inc", "kint_inc"),
-            ("k3dec", "kmin_dec"),
-            ("k3inc", "kmin_inc"),
-        )
-    ]
-    il, jf = col("l"), col("f")
-    has_tensor = None not in tensor_cols
-    if not has_tensor and (None in dir_cols or il is None or jf is None):
-        raise ValueError(
-            "the table has neither tensor columns nor directions with L, F"
-        )
     site_name = name or stem or "Default"
-    specimens = []
-    dropped = []
-    for n, ln in enumerate(rows[1:], start=2):
-        parts = ln.split()
+    specimens, dropped = [], []
+    for row_number, line in enumerate(rows[1:], start=2):
+        parts = line.split()
         if len(parts) < len(header):
-            dropped.append(n)
+            dropped.append(row_number)
             continue
         try:
-            if has_tensor:
-                T = tensor_from_components(*(float(parts[i]) for i in tensor_cols))
-            else:
-                d = [float(parts[i]) for i in dir_cols]
-                T = _tensor_from_directions(
-                    float(parts[il]),
-                    float(parts[jf]),
-                    list(zip(d[::2], d[1::2], strict=True)),
-                )
-            bulk = float(parts[ikm]) if ikm is not None else None
+            tensor, bulk = _anisoft_values(parts, columns)
         except ValueError:
-            dropped.append(n)
+            dropped.append(row_number)
             continue
         specimens.append(
-            AMSSpecimen(parts[iname], T, bulk=bulk, site=site_name, frame=frame)
+            AMSSpecimen(
+                parts[columns["name"]], tensor, bulk=bulk, site=site_name, frame=frame
+            )
         )
+
     if dropped and specimens:
-        shown = ", ".join(map(str, dropped[:3])) + (", ..." if len(dropped) > 3 else "")
+        shown = ", ".join(map(str, dropped[:3]))
+        if len(dropped) > 3:
+            shown += ", ..."
         warnings.warn(
             f"{len(dropped)} table rows are short or not numeric and were skipped "
             f"(rows {shown})",
@@ -464,8 +512,11 @@ def read_anisoft_table(source, name=None, frame="geographic", site=None):
         )
     if not specimens:
         raise ValueError("no specimens found")
+
     result = AMSSite(specimens, name=site_name)
-    return result.split(site) if site is not None else result
+    if site is None:
+        return result
+    return result.split(site)
 
 
 # -- AGICO RAN files and AEX tables ----------------------------------------------
@@ -484,6 +535,67 @@ def _looks_like_ran(raw):
         for i in range(0, len(raw) - _RAN_HEADER, _RAN_HEADER)
     )
     return all(n.decode("latin-1").rstrip("\x00 ").isprintable() for n in names)
+
+
+def _ran_header(raw):
+    """Locality, rock and orientation parameters (None if absent) of a RAN file."""
+
+    def field(start, end):
+        return raw[start:end].decode("latin-1").replace("\x00", " ").strip()
+
+    digits = re.findall(r"\d+", field(48, 62))
+    codes = tuple(int(d) for d in digits) if len(digits) == 4 else None
+    return {"locality": field(2, 32), "rock": field(32, 48), "op": codes}
+
+
+def _ran_specimen(values, record_number, header, site_name):
+    """The specimen of one unpacked record and the trace of its normed tensor."""
+    raw_name, first, mean = values[0], values[1], values[2]
+    components, raw_tag = values[3:9], values[9]
+    foliation_azimuth, foliation_dip, lineation_azimuth, plunge = values[10:14]
+
+    specimen_name = raw_name.decode("latin-1").rstrip("\x00 ")
+    is_record = (
+        specimen_name
+        and specimen_name.isprintable()
+        and np.all(np.isfinite([first, *components]))
+    )
+    if not is_record:
+        raise ValueError(
+            f"record {record_number}: not a RAN file (no name or finite values)"
+        )
+
+    codes = header["op"]
+    # P4 = 90 stores the strike, so 90 degrees turn it into the dip direction
+    p4 = codes[3] if codes and codes[3] in (0, 90) else 0
+    tag = raw_tag.decode("latin-1").rstrip("\x00 ")
+    bedding = None
+    if tag != "00" and foliation_dip > 0:
+        bedding = ((foliation_azimuth + p4) % 360, float(foliation_dip))
+
+    # the first float repeats the mean (SUSAR) or holds the field in A/m (SUFAR 1.x)
+    repeats_mean = abs(first - mean) <= 1e-6 * abs(mean)
+    specimen = AMSSpecimen(
+        name=specimen_name,
+        tensor=tensor_from_components(*components),
+        bulk=float(mean) * 1e-6,
+        azimuth=None,
+        hade=None,
+        bedding=bedding,
+        site=site_name,
+        frame="geographic",
+        meta={
+            "op": codes,
+            "locality": header["locality"],
+            "rock": header["rock"],
+            "norming_factor": float(mean) * 1e-6,
+            "field": None if repeats_mean else float(first),
+            "foliation_tag": tag,
+            "foliation": (float(foliation_azimuth), float(foliation_dip)),
+            "lineation": (float(lineation_azimuth), float(plunge)),
+        },
+    )
+    return specimen, components[0] + components[1] + components[2]
 
 
 def read_ran(source, name=None):
@@ -530,73 +642,36 @@ def read_ran(source, name=None):
         raise TypeError("RAN files are binary, open the file in 'rb' mode")
     if len(raw) < 2 * _RAN_HEADER:
         raise ValueError("not a RAN file: shorter than a header and one record")
-    head = raw[:_RAN_HEADER]
-
-    def field(a, b):
-        return head[a:b].decode("latin-1").replace("\x00", " ").strip()
-
-    locality, rock = field(2, 32), field(32, 48)
-    digits = re.findall(r"\d+", field(48, 62))
-    codes = tuple(int(d) for d in digits) if len(digits) == 4 else None
-    if codes is None:
+    header = _ran_header(raw)
+    if header["op"] is None:
         warnings.warn(
             "no orientation parameters P1-P4 in the header of the RAN file, "
             "the foliation is read as a dip direction (P4 = 0)",
             stacklevel=2,
         )
-    p4 = codes[3] if codes and codes[3] in (0, 90) else 0
-    n, extra = divmod(len(raw) - _RAN_HEADER, _RAN_HEADER)
+
+    # header and records have the same size
+    n_records, extra = divmod(len(raw) - _RAN_HEADER, _RAN_HEADER)
     if extra:
         warnings.warn(
             f"{extra} trailing bytes of the RAN file are not a record and were ignored",
             stacklevel=2,
         )
+
     site = AMSSite(name=name or stem or "Default")
-    odd = []
-    for i in range(n):
-        vals = _RAN_RECORD.unpack_from(raw, _RAN_HEADER + i * _RAN_HEADER)
-        nm, mean, norm, k, tag = vals[0], vals[1], vals[2], vals[3:9], vals[9]
-        f_az, f_dip, l_az, l_pl = vals[10:14]
-        sp = nm.decode("latin-1").rstrip("\x00 ")
-        if not sp or not sp.isprintable() or not np.all(np.isfinite([mean, *k])):
-            raise ValueError(
-                f"record {i + 1}: not a RAN file (no name or finite values)"
-            )
-        if abs(k[0] + k[1] + k[2] - 3) > 0.1:
-            odd.append(sp)
-        tag = tag.decode("latin-1").rstrip("\x00 ")
-        bedding = None
-        if tag != "00" and f_dip > 0:
-            bedding = ((f_az + p4) % 360, float(f_dip))
-        site.append(
-            AMSSpecimen(
-                name=sp,
-                tensor=tensor_from_components(*k),
-                bulk=float(norm) * 1e-6,
-                azimuth=None,
-                hade=None,
-                bedding=bedding,
-                site=site.name,
-                frame="geographic",
-                meta={
-                    "op": codes,
-                    "locality": locality,
-                    "rock": rock,
-                    "norming_factor": float(norm) * 1e-6,
-                    "field": None
-                    if abs(mean - norm) <= 1e-6 * abs(norm)
-                    else float(mean),
-                    "foliation_tag": tag,
-                    "foliation": (float(f_az), float(f_dip)),
-                    "lineation": (float(l_az), float(l_pl)),
-                },
-            )
-        )
-    if odd:
+    wrong_trace = []
+    for index in range(n_records):
+        values = _RAN_RECORD.unpack_from(raw, _RAN_HEADER * (index + 1))
+        specimen, trace = _ran_specimen(values, index + 1, header, site.name)
+        if abs(trace - 3) > 0.1:
+            wrong_trace.append(specimen.name)
+        site.append(specimen)
+
+    if wrong_trace:
+        others = " and others" if len(wrong_trace) > 3 else ""
         warnings.warn(
-            f"the normed tensor of {', '.join(odd[:3])}"
-            f"{' and others' if len(odd) > 3 else ''} does not have trace 3, "
-            "is this the layout of a RAN file?",
+            f"the normed tensor of {', '.join(wrong_trace[:3])}{others} "
+            "does not have trace 3, is this the layout of a RAN file?",
             stacklevel=2,
         )
     if not len(site):

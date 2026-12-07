@@ -365,6 +365,7 @@ class Stress2(Tensor2):
         return f"{self.label()}\n{rounded(stress_sign() * np.asarray(self), n)!s}"
 
     def to_json(self):
+        """Return as JSON dict, marked as mechanical sign convention."""
         obj = super().to_json()
         obj["stress_convention"] = "mechanical"
         return obj

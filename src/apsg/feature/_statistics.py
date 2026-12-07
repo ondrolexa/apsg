@@ -451,6 +451,18 @@ def tensor_error_bootstrap(
     return _summarize_bootstrap(sims, ref, level, None, normalize)
 
 
+def _two_sample_t2(x1, x2):
+    """Hotelling T² of two samples with a pooled covariance."""
+    n1, n2 = len(x1), len(x2)
+    n = n1 + n2
+    difference = x1.mean(axis=0) - x2.mean(axis=0)
+    pooled_covariance = (
+        np.cov(x1, rowvar=False) * (n1 - 1) + np.cov(x2, rowvar=False) * (n2 - 1)
+    ) / (n - 2)
+    inverse = np.linalg.pinv(pooled_covariance)
+    return float(n1 * n2 / n * difference @ inverse @ difference)
+
+
 def compare_tensor_means(
     a, b, level=0.95, normalize=False, method="hotelling", n_resamples=2000, rng=None
 ):
@@ -490,8 +502,8 @@ def compare_tensor_means(
 
     A = np.asarray(a, dtype=float)
     B = np.asarray(b, dtype=float)
-    for K in (A, B):
-        if K.ndim != 3 or K.shape[1:] != (3, 3):
+    for tensors in (A, B):
+        if tensors.ndim != 3 or tensors.shape[1:] != (3, 3):
             raise ValueError("tensors must have shape (n, 3, 3)")
     n1, n2 = len(A), len(B)
     if n1 < 2 or n2 < 2 or n1 + n2 < 7:
@@ -506,46 +518,38 @@ def compare_tensor_means(
     X1, X2 = _deviatoric(A), _deviatoric(B)
     n = n1 + n2
 
-    def t2(x1, x2):
-        d = x1.mean(axis=0) - x2.mean(axis=0)
-        S = (
-            np.cov(x1, rowvar=False) * (len(x1) - 1)
-            + np.cov(x2, rowvar=False) * (len(x2) - 1)
-        ) / (n - 2)
-        return float(n1 * n2 / n * d @ np.linalg.pinv(S) @ d)
-
-    stat = t2(X1, X2)
+    statistic = _two_sample_t2(X1, X2)
     if method == "hotelling":
         scale = 5 * (n - 2) / (n - 5 - 1)
         return TestResult(
             name="Jelinek two-sample tensor",
-            statistic=stat,
-            p_value=float(fdist.sf(stat / scale, 5, n - 6)),
+            statistic=statistic,
+            p_value=float(fdist.sf(statistic / scale, 5, n - 6)),
             df=(5, n - 6),
             critical=float(scale * fdist.ppf(level, 5, n - 6)),
             level=level,
             source="Hotelling T² of the deviatoric components (Jelinek, 1978, eq. 44-46)",
             extra={"n": (n1, n2)},
         )
+
     from apsg.feature._distributions._base import as_rng
 
     if int(n_resamples) < 99:
         raise ValueError("n_resamples must be at least 99")
     rng = as_rng(rng)
-    X = np.vstack([X1, X2])
-    count = 0
-    stats = np.empty(int(n_resamples))
+    pooled = np.vstack([X1, X2])
+    permuted = np.empty(int(n_resamples))
     for i in range(int(n_resamples)):
-        perm = rng.permutation(n)
-        stats[i] = t2(X[perm[:n1]], X[perm[n1:]])
-    count = int(np.sum(stats >= stat))
+        order = rng.permutation(n)
+        permuted[i] = _two_sample_t2(pooled[order[:n1]], pooled[order[n1:]])
+    count = int(np.sum(permuted >= statistic))
     return TestResult(
         name="Jelinek two-sample tensor (permutation)",
-        statistic=stat,
-        p_value=(1 + count) / (1 + len(stats)),
+        statistic=statistic,
+        p_value=(1 + count) / (1 + len(permuted)),
         df=None,
-        critical=float(np.quantile(stats, level)),
+        critical=float(np.quantile(permuted, level)),
         level=level,
         source="permutation test of Hotelling T² of the deviatoric components",
-        extra={"n": (n1, n2), "n_resamples": len(stats)},
+        extra={"n": (n1, n2), "n_resamples": len(permuted)},
     )

@@ -36,6 +36,7 @@ from apsg.pandas import FolArray, LinArray, pd
 
 
 def default_meta():
+    """Meta entries of a new SDB database."""
     return {
         "version": "3.1.0",
         "crs": "EPSG:4326",
@@ -46,6 +47,7 @@ def default_meta():
 
 
 def default_initial_values():
+    """Structure types and unit of a new SDB database."""
     return [
         Structype(
             pos=1,
@@ -68,11 +70,13 @@ def default_initial_values():
 
 
 def before_commit_meta_update(session):
+    """Session hook: stamp the ``updated`` time of the database."""
     u = session.query(Meta).filter_by(name="updated").first()
     u.value = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
 
 
 def before_insert_pos_update(mapper, connection, target):
+    """Mapper hook: append a row without ``pos`` at the end of the order."""
     if target.pos is None:
         t = str(mapper.persist_selectable)
         query = f"SELECT max({t}.pos) FROM {t}"
@@ -82,6 +86,20 @@ def before_insert_pos_update(mapper, connection, target):
         else:
             maxpos += 1
         target.pos = maxpos
+
+
+def _stored_attributes(row, store):
+    """The attributes of a measurement named in `store`."""
+    getters = {
+        "id": lambda: row.id,
+        "x_coord": lambda: row.site.x_coord,
+        "y_coord": lambda: row.site.y_coord,
+        "site": lambda: row.site.name,
+        "unit": lambda: row.site.unit.name,
+        "tags": lambda: "|".join([tag.name for tag in row.tags]),
+        "geo": lambda: (row.site.x_coord, row.site.y_coord),
+    }
+    return {name: get() for name, get in getters.items() if name in store}
 
 
 class SDBSession:
@@ -145,6 +163,7 @@ class SDBSession:
         return self.info()
 
     def info(self, data=False):
+        """Summary of the database; with `data`, also counts per structure."""
         lines = []
         lines.append(f"PySDB database version: {self.meta('version').value}")
         lines.append(f"PySDB database CRS: {self.meta('crs').value}")
@@ -604,75 +623,48 @@ class SDBSession:
             >> df = db.df("S2", tag=dict(name="AP"))
 
         """
-        site = kwargs.get("site", {})
-        unit = kwargs.get("unit", {})
-        tag = kwargs.get("tag", {})
-        store = kwargs.get("store", [])
         expand_tags = kwargs.get("expand_tags", False)
-        apsg = kwargs.get("apsg", False)
-
-        def get_attrs(v):
-            res = {}
-            if "id" in store:
-                res["id"] = v.id
-            if "x_coord" in store:
-                res["x_coord"] = v.site.x_coord
-            if "y_coord" in store:
-                res["y_coord"] = v.site.y_coord
-            if "site" in store:
-                res["site"] = v.site.name
-            if "unit" in store:
-                res["unit"] = v.site.unit.name
-            if "tags" in store:
-                res["tags"] = [t.name for t in v.tags]
-            if "geo" in store:
-                res["geo"] = (v.site.x_coord, v.site.y_coord)
-            return res
-
+        as_apsg = kwargs.get("apsg", False)
         structype = self._resolve_structype(structype)
-        res = []
-        sdata = []
-        for row in (
-            self.session.query(Structdata)
-            .filter_by(structype=structype)
-            .join(Structdata.site)
-            .filter_by(**site)
-            .join(Site.unit)
-            .filter_by(**unit)
-            .outerjoin(Structdata.tags)
-            .filter_by(**tag)
-            .all()
-        ):
-            item = {
+        rows = self._query_structdata(
+            structype,
+            site=kwargs.get("site", {}),
+            unit=kwargs.get("unit", {}),
+            tag=kwargs.get("tag", {}),
+        )
+
+        records, measurements = [], []
+        for row in rows:
+            record = {
                 "site": row.site.name,
                 "x_coord": row.site.x_coord,
                 "y_coord": row.site.y_coord,
                 "unit": row.site.unit.name,
             }
-            if apsg:
-                item[structype.structure] = None
-                sdata.append((row.azimuth, row.inclination))
+            if as_apsg:
+                # placeholder to keep the column order, filled with the array below
+                record[structype.structure] = None
+                measurements.append((row.azimuth, row.inclination))
             else:
-                item["structure"] = row.structype.structure
-                item["azi"] = row.azimuth
-                item["inc"] = row.inclination
+                record["structure"] = row.structype.structure
+                record["azi"] = row.azimuth
+                record["inc"] = row.inclination
             if expand_tags:
-                item.update({tag.name: "x" for tag in row.tags})
+                record.update({tag.name: "x" for tag in row.tags})
             else:
-                item["tags"] = ",".join([tag.name for tag in row.tags])
-            res.append(item)
+                record["tags"] = ",".join([tag.name for tag in row.tags])
+            records.append(record)
 
-        df = pd.DataFrame(res)
-        if apsg:
-            if structype.planar:
-                df[structype.structure] = FolArray(
-                    [Foliation(azi, inc) for azi, inc in sdata]
-                )
-            else:
-                df[structype.structure] = LinArray(
-                    [Lineation(azi, inc) for azi, inc in sdata]
-                )
-        return df
+        frame = pd.DataFrame(records)
+        if not as_apsg:
+            return frame
+        array_class, feature_class = LinArray, Lineation
+        if structype.planar:
+            array_class, feature_class = FolArray, Foliation
+        frame[structype.structure] = array_class(
+            [feature_class(azi, inc) for azi, inc in measurements]
+        )
+        return frame
 
     def getset(self, structype, **kwargs):
         """Method to retrieve data from SDB database to ``FeatureSet``.
@@ -694,31 +686,29 @@ class SDBSession:
             >> g = db.getset("S2", tag=dict(name="AP"))
 
         """
-        site = kwargs.get("site", {})
-        unit = kwargs.get("unit", {})
-        tag = kwargs.get("tag", {})
         store = kwargs.get("store", [])
-
-        def get_attrs(v):
-            res = {}
-            if "id" in store:
-                res["id"] = v.id
-            if "x_coord" in store:
-                res["x_coord"] = v.site.x_coord
-            if "y_coord" in store:
-                res["y_coord"] = v.site.y_coord
-            if "site" in store:
-                res["site"] = v.site.name
-            if "unit" in store:
-                res["unit"] = v.site.unit.name
-            if "tags" in store:
-                res["tags"] = "|".join([t.name for t in v.tags])
-            if "geo" in store:
-                res["geo"] = (v.site.x_coord, v.site.y_coord)
-            return res
-
         structype = self._resolve_structype(structype)
-        data = (
+        rows = self._query_structdata(
+            structype,
+            site=kwargs.get("site", {}),
+            unit=kwargs.get("unit", {}),
+            tag=kwargs.get("tag", {}),
+        )
+        if structype.planar == 1:
+            set_class, feature_class = FoliationSet, Foliation
+        else:
+            set_class, feature_class = LineationSet, Lineation
+        features = [
+            feature_class(
+                row.azimuth, row.inclination, **_stored_attributes(row, store)
+            )
+            for row in rows
+        ]
+        return set_class(features, name=structype.structure)
+
+    def _query_structdata(self, structype, *, site, unit, tag):
+        """Measurements of `structype` filtered by site, unit and tag columns."""
+        return (
             self.session.query(Structdata)
             .filter_by(structype=structype)
             .join(Structdata.site)
@@ -729,31 +719,6 @@ class SDBSession:
             .filter_by(**tag)
             .all()
         )
-        if structype.planar == 1:
-            res = FoliationSet(
-                [
-                    Foliation(
-                        v.azimuth,
-                        v.inclination,
-                        **get_attrs(v),
-                    )
-                    for v in data
-                ],
-                name=structype.structure,
-            )
-        else:
-            res = LineationSet(
-                [
-                    Lineation(
-                        v.azimuth,
-                        v.inclination,
-                        **get_attrs(v),
-                    )
-                    for v in data
-                ],
-                name=structype.structure,
-            )
-        return res
 
     def _resolve_structype(self, structype):
         """Return the ``Structype`` given by its name or instance."""

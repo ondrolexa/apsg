@@ -57,6 +57,7 @@ class Matrix(ABC):
 
     @property
     def flat_coefs(self):
+        """Coefficients as a flat tuple, row by row."""
         return tuple(c for row in self._coefs for c in row)
 
     def __repr__(self):
@@ -64,12 +65,14 @@ class Matrix(ABC):
         return f"{self.label()}\n{rounded(np.asarray(self), n)!s}"
 
     def label(self):
+        """Label used in plot legends."""
         return self.__class__.__name__
 
     def __hash__(self):
         return hash((self.label(),) + self._coefs)
 
     def to_json(self):
+        """Return as JSON dict."""
         return {
             "datatype": self.label(),
             "args": (self._coefs,),
@@ -175,10 +178,12 @@ class Matrix(ABC):
 
     @property
     def I(self):
+        """Inverse matrix."""
         return self._derive(np.linalg.inv(self))
 
     @property
     def T(self):
+        """Transposed matrix."""
         return self._derive(np.array(self).T)
 
     def transform(self, other):
@@ -293,6 +298,7 @@ class Matrix2(Matrix):
         return 2
 
     def dot(self, other):
+        """Matrix-vector product."""
         return Vector2(np.dot(np.array(self), other))
 
     def __matmul__(self, other):
@@ -447,6 +453,7 @@ class Matrix3(Matrix):
         return 3
 
     def dot(self, other):
+        """Matrix-vector product."""
         return Vector3(np.dot(np.array(self), other))
 
     def __matmul__(self, other):

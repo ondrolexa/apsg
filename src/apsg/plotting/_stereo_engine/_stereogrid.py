@@ -118,6 +118,78 @@ class StereoGrid:
         """Return the NED unit vector where the grid is maximal."""
         return self.grid[self.values.argmax()].copy()
 
+    def _spherical_harmonic_z(self, features, k, n_max):
+        """Density at the grid points from a spherical harmonic expansion.
+
+        Returned as standard deviations above uniformity, like `_kamb_z`.
+        """
+        if not _HAS_SCIPY:
+            raise ImportError(
+                "calculate_density(method='sph') requires scipy; "
+                "install it, or use method='kamb' instead"
+            )
+        n = len(features)
+        if n_max is None:
+            # match the angular resolution to the Kamb kernel of the same
+            # sigma, whose width is about 1 / sqrt(k) radians, i.e. degrees
+            # up to about sqrt(k); the factor 1.15 and the 2..40 bounds are
+            # this implementation's choice (no literature source recorded)
+            n_max = int(2 * round(1.15 * np.sqrt(k)))
+            n_max = max(2, min(n_max, 40))
+        if n_max % 2 != 0:
+            raise ValueError("n_max must be an even integer for axial data.")
+
+        polar_f = np.arccos(np.clip(features[:, 2], -1.0, 1.0))
+        azimuthal_f = np.arctan2(features[:, 1], features[:, 0])
+        coefficients = {}
+        for degree in range(0, n_max + 1, 2):
+            # Lanczos sigma factor tapers higher-degree coefficients to
+            # suppress Gibbs-phenomenon ringing near concentrated peaks.
+            taper = np.sinc(degree / (n_max + 1))
+            for m in range(-degree, degree + 1):
+                harmonic = _real_sph_harm(degree, m, polar_f, azimuthal_f)
+                coefficients[(degree, m)] = taper * np.sum(harmonic) / n
+
+        # normalize to multiples of uniform: mean = 1 exactly, by construction
+        y_0_0 = 1.0 / np.sqrt(4 * np.pi)
+        mean_value = coefficients[(0, 0)] * y_0_0
+        coefficients = {key: c / mean_value for key, c in coefficients.items()}
+
+        polar_g = np.arccos(np.clip(self.grid[:, 2], -1.0, 1.0))
+        azimuthal_g = np.arctan2(self.grid[:, 1], self.grid[:, 0])
+        density = _evaluate_odf(coefficients, polar_g, azimuthal_g)
+        # Converted to "sigma above uniform": under the uniform (null)
+        # hypothesis Var[odf(g)] = sum_{l=2,4,...,n_max} weight(l)^2 * (2l+1) / n,
+        # the same everywhere on the sphere -- deliberately *not* clipped to
+        # >=0 first, this is a genuine two-sided Z.
+        null_variance = (
+            sum(
+                np.sinc(degree / (n_max + 1)) ** 2 * (2 * degree + 1)
+                for degree in range(2, n_max + 1, 2)
+            )
+            / n
+        )
+        return (density - 1.0) / np.sqrt(null_variance)
+
+    def _kamb_z(self, features, k, sigma):
+        """Exponential Kamb counting at the grid points, in standard deviations."""
+        n = len(features)
+        # scale is Vollmer's (1995) normalizer that makes
+        # cnt.sum(axis=1)/scale have SD 1 under the uniform/null
+        # distribution -- but its *mean* under that null is `sigma`
+        # itself, not 0. Subtracting `sigma` directly gives a proper Z
+        # statistic (mean 0, SD 1 under uniform data). Not clipped, for
+        # the same reason `sph` isn't.
+        scale = np.sqrt(n * (k / 2.0 - 1) / k**2)
+        # summed over chunks of features, as the whole grid x features
+        # matrix of a large data set doesn't fit in memory
+        chunk = max(1, _KAMB_CHUNK // len(self.grid))
+        counts = np.zeros(len(self.grid))
+        for start in range(0, n, chunk):
+            block = features[start : start + chunk]
+            counts += np.exp(k * (np.abs(self.grid @ block.T) - 1)).sum(axis=1)
+        return counts / scale - sigma
+
     def calculate_density(self, features, method="sph", **kwargs):
         """Calculate density distribution of vectors from `features`.
 
@@ -169,67 +241,9 @@ class StereoGrid:
         k = 2 * (1.0 + n / sigma**2)
 
         if method == "sph":
-            if not _HAS_SCIPY:
-                raise ImportError(
-                    "calculate_density(method='sph') requires scipy; "
-                    "install it, or use method='kamb' instead"
-                )
-            n_max = kwargs.get("n_max", None)
-            if n_max is None:
-                # match the angular resolution to the Kamb kernel of the same
-                # sigma, whose width is about 1 / sqrt(k) radians, i.e. degrees
-                # up to about sqrt(k); the factor 1.15 and the 2..40 bounds are
-                # this implementation's choice (no literature source recorded)
-                n_max = int(2 * round(1.15 * np.sqrt(k)))
-                n_max = max(2, min(n_max, 40))
-            if n_max % 2 != 0:
-                raise ValueError("n_max must be an even integer for axial data.")
-            polar_f = np.arccos(np.clip(features[:, 2], -1.0, 1.0))
-            azimuthal_f = np.arctan2(features[:, 1], features[:, 0])
-            coeffs = {}
-            for deg in range(0, n_max + 1, 2):
-                # Lanczos sigma factor tapers higher-degree coefficients to
-                # suppress Gibbs-phenomenon ringing near concentrated peaks.
-                taper = np.sinc(deg / (n_max + 1))
-                for m in range(-deg, deg + 1):
-                    y_nm = _real_sph_harm(deg, m, polar_f, azimuthal_f)
-                    coeffs[(deg, m)] = taper * np.sum(y_nm) / n
-            c_0_0 = coeffs[(0, 0)]
-            y_0_0 = 1.0 / np.sqrt(4 * np.pi)
-            mean_odf_value = c_0_0 * y_0_0
-            mud_coeffs = {k_: c / mean_odf_value for k_, c in coeffs.items()}
-            polar_g = np.arccos(np.clip(self.grid[:, 2], -1.0, 1.0))
-            azimuthal_g = np.arctan2(self.grid[:, 1], self.grid[:, 0])
-            # mean=1 (MUD) exactly, by construction. Converted to "sigma
-            # above uniform" below: under the uniform (null) hypothesis
-            # Var[odf(g)] = sum_{l=2,4,...,n_max} weight(l)^2 * (2l+1) / n,
-            # the same everywhere on the sphere -- deliberately *not*
-            # clipped to >=0 first, this is a genuine two-sided Z.
-            odf = _evaluate_odf(mud_coeffs, polar_g, azimuthal_g)
-            sd_null = np.sqrt(
-                sum(
-                    np.sinc(ll / (n_max + 1)) ** 2 * (2 * ll + 1)
-                    for ll in range(2, n_max + 1, 2)
-                )
-                / n
-            )
-            self.values = (odf - 1.0) / sd_null
+            self.values = self._spherical_harmonic_z(features, k, kwargs.get("n_max"))
         elif method == "kamb":
-            # scale is Vollmer's (1995) normalizer that makes
-            # cnt.sum(axis=1)/scale have SD 1 under the uniform/null
-            # distribution -- but its *mean* under that null is `sigma`
-            # itself, not 0. Subtracting `sigma` directly gives a proper Z
-            # statistic (mean 0, SD 1 under uniform data). Not clipped, for
-            # the same reason `sph` isn't.
-            scale = np.sqrt(n * (k / 2.0 - 1) / k**2)
-            # summed over chunks of features, as the whole grid x features
-            # matrix of a large data set doesn't fit in memory
-            chunk = max(1, _KAMB_CHUNK // len(self.grid))
-            counts = np.zeros(len(self.grid))
-            for start in range(0, n, chunk):
-                block = features[start : start + chunk]
-                counts += np.exp(k * (np.abs(self.grid @ block.T) - 1)).sum(axis=1)
-            self.values = counts / scale - sigma
+            self.values = self._kamb_z(features, k, sigma)
         else:
             raise ValueError(f"Unknown method {method!r}, expected 'sph' or 'kamb'")
 

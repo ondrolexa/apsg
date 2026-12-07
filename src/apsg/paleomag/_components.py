@@ -82,6 +82,16 @@ SEARCH_CRITERIA = ComponentCriteria(n_min=4, mad_max=10.0, dang_max=None)
 # ---------------------------------------------------------------------------
 
 
+def _axes_and_mads(tensors):
+    """MAD of a line fit and the major axis of each ``(W, 3, 3)`` tensor."""
+    values, vectors = np.linalg.eigh(tensors)
+    values = np.clip(values, 0, None)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (values[:, 0] + values[:, 1]) / values[:, 2]
+        mad = np.degrees(np.arctan(np.sqrt(ratio)))
+    return np.where(np.isfinite(mad), mad, np.inf), vectors[:, :, 2]
+
+
 def _windows(X, min_steps, max_steps=None):
     """Statistics of all contiguous windows of the rows of `X` (n, 3).
 
@@ -104,42 +114,43 @@ def _windows(X, min_steps, max_steps=None):
     ]
     if not pairs:
         return None
-    ii, jj = np.array(pairs).T
-    c1 = np.vstack([np.zeros(3), np.cumsum(X, axis=0)])
-    c2 = np.concatenate(
+    first, last = np.array(pairs).T
+
+    # cumulative sums of x and x x' give every window sum by one subtraction
+    cum_x = np.vstack([np.zeros(3), np.cumsum(X, axis=0)])
+    cum_xx = np.concatenate(
         [np.zeros((1, 3, 3)), np.cumsum(np.einsum("ni,nj->nij", X, X), axis=0)]
     )
-    m = (jj - ii + 1).astype(float)
-    s1, s2 = c1[jj + 1] - c1[ii], c2[jj + 1] - c2[ii]
-    mean = s1 / m[:, None]
-    free = s2 / m[:, None, None] - mean[:, :, None] * mean[:, None, :]
-    anch = s2 / m[:, None, None]
-    out = {"i": ii, "j": jj, "n": (jj - ii + 1)}
-    vecs = {}
-    for key, T in (("free", free), ("anch", anch)):
-        w, v = np.linalg.eigh(T)
-        w = np.clip(w, 0, None)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            mad = np.degrees(np.arctan(np.sqrt((w[:, 0] + w[:, 1]) / w[:, 2])))
-        out["mad" if key == "free" else "mad_anchored"] = np.where(
-            np.isfinite(mad), mad, np.inf
-        )
-        vecs[key] = v[:, :, 2]
-    ref = X[ii] - X[jj]
-    flip = np.einsum("wi,wi->w", vecs["free"], ref) < 0
-    vecs["free"][flip] *= -1
-    flip = np.einsum("wi,wi->w", vecs["anch"], s1) < 0
-    vecs["anch"][flip] *= -1
+    size = (last - first + 1).astype(float)
+    sum_x = cum_x[last + 1] - cum_x[first]
+    sum_xx = cum_xx[last + 1] - cum_xx[first]
+    mean = sum_x / size[:, None]
+
+    anchored_tensor = sum_xx / size[:, None, None]
+    free_tensor = anchored_tensor - mean[:, :, None] * mean[:, None, :]
+    mad_free, free = _axes_and_mads(free_tensor)
+    mad_anchored, anchored = _axes_and_mads(anchored_tensor)
+
+    # the same senses as Specimen.pca
+    free[np.einsum("wi,wi->w", free, X[first] - X[last]) < 0] *= -1
+    anchored[np.einsum("wi,wi->w", anchored, sum_x) < 0] *= -1
+
     norm = np.linalg.norm(mean, axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
-        cosd = np.einsum("wi,wi->w", vecs["free"], mean) / norm
-    out["dang"] = np.where(
-        norm > 0, np.degrees(np.arccos(np.clip(cosd, -1, 1))), np.nan
-    )
-    cosa = np.abs(np.einsum("wi,wi->w", vecs["free"], vecs["anch"]))
-    out["alpha"] = np.degrees(np.arccos(np.clip(cosa, -1, 1)))
-    out["v"] = vecs["free"]
-    return out
+        cos_dang = np.einsum("wi,wi->w", free, mean) / norm
+    dang = np.where(norm > 0, np.degrees(np.arccos(np.clip(cos_dang, -1, 1))), np.nan)
+    cos_alpha = np.abs(np.einsum("wi,wi->w", free, anchored))
+
+    return {
+        "i": first,
+        "j": last,
+        "n": last - first + 1,
+        "mad": mad_free,
+        "mad_anchored": mad_anchored,
+        "dang": dang,
+        "alpha": np.degrees(np.arccos(np.clip(cos_alpha, -1, 1))),
+        "v": free,
+    }
 
 
 def window_fits(specimen, min_steps=4, max_steps=None, steps=None):
@@ -278,6 +289,61 @@ def find_component(
     return _component(specimen, inside, coords, best["alpha"])
 
 
+def _best_partition(n_steps, costs, *, max_components, skip_penalty, share_boundary):
+    """Cheapest set of segments covering the path, by dynamic programming.
+
+    `costs` maps each acceptable ``(first, last)`` segment to its cost; a step
+    outside every segment costs `skip_penalty`. Returns the sorted segments.
+    """
+    # state (p, k, shared): steps 0..p-1 decided, k segments used, `shared` says the
+    # last segment ended at step p - 1 (that step may start the next segment)
+    start_state = (0, 0, False)
+    # state -> (total cost, (previous state, segment taken or None))
+    best = {start_state: (0.0, None)}
+
+    def relax(state, cost, back):
+        if cost < best.get(state, (float("inf"), None))[0]:
+            best[state] = (cost, back)
+
+    states = (
+        (p, k, shared)
+        for p in range(n_steps)
+        for k in range(max_components + 1)
+        for shared in (False, True)
+    )
+    for state in states:
+        if state not in best:
+            continue
+        p, k, shared = state
+        cost = best[state][0]
+        relax((p + 1, k, False), cost + skip_penalty, (state, None))
+        if k >= max_components:
+            continue
+
+        firsts = [p]
+        if shared and share_boundary:
+            firsts.append(p - 1)
+        for first in firsts:
+            for last in range(first, n_steps):
+                if (first, last) in costs:
+                    relax(
+                        (last + 1, k + 1, True),
+                        cost + costs[(first, last)],
+                        (state, (first, last)),
+                    )
+
+    finals = [state for state in best if state[0] == n_steps]
+    if not finals:
+        return []
+    state = min(finals, key=lambda final: best[final][0])
+    chosen = []
+    while best[state][1] is not None:
+        state, segment = best[state][1]
+        if segment is not None:
+            chosen.append(segment)
+    return sorted(chosen)
+
+
 def find_components(
     specimen,
     criteria=None,
@@ -312,64 +378,33 @@ def find_components(
         list of Component: in treatment order, each with `alpha`; empty if no window passes.
     """
     criteria = criteria or SEARCH_CRITERIA
-    pos = np.arange(len(specimen))[steps if steps is not None else slice(None)]
+    positions = np.arange(len(specimen))[steps if steps is not None else slice(None)]
     table = _accepted(
         window_fits(specimen, min_steps=criteria.n_min or 2, steps=steps), criteria
     )
     if not len(table) or max_components < 1:
         return []
-    where = {int(p): k for k, p in enumerate(pos)}  # position -> index in the selection
-    seg = {}  # (i, j) in the selection -> (cost, alpha, positions)
+
+    # step position in the specimen -> index in the selection
+    index_of = {int(position): index for index, position in enumerate(positions)}
     mad_max = criteria.mad_max or 5.0
+    costs, alphas = {}, {}  # keyed by (first, last) index in the selection
     for row in table.itertuples():
-        seg[(where[int(row.start)], where[int(row.end)])] = (
-            segment_penalty + row.mad / mad_max,
-            row.alpha,
-        )
-    n = len(pos)
-    inf = float("inf")
-    # state (p, k, shared): steps 0..p-1 decided, k segments used, `shared` says the
-    # last segment ended at step p - 1 (that step may start the next segment)
-    best = {(0, 0, False): (0.0, None)}
+        window = (index_of[int(row.start)], index_of[int(row.end)])
+        costs[window] = segment_penalty + row.mad / mad_max
+        alphas[window] = row.alpha
 
-    def relax(state, cost, back):
-        if cost < best.get(state, (inf, None))[0]:
-            best[state] = (cost, back)
-
-    for p in range(n):
-        for k in range(max_components + 1):
-            for shared in (False, True):
-                state = (p, k, shared)
-                if state not in best:
-                    continue
-                cost = best[state][0]
-                relax((p + 1, k, False), cost + skip_penalty, (state, None))
-                if k >= max_components:
-                    continue
-                starts = [p] + ([p - 1] if shared and share_boundary else [])
-                for s in starts:
-                    for j in range(s, n):
-                        if (s, j) in seg:
-                            relax(
-                                (j + 1, k + 1, True),
-                                cost + seg[(s, j)][0],
-                                (state, (s, j)),
-                            )
-    finals = [s for s in best if s[0] == n]
-    if not finals:
-        return []
-    state = min(finals, key=lambda s_: best[s_][0])
-    chosen = []
-    while best[state][1] is not None:
-        prev, move = best[state][1]
-        if move is not None:
-            chosen.append(move)
-        state = prev
-    chosen.sort()
-    out = []
-    for i, j in chosen:
-        out.append(_component(specimen, pos[i : j + 1], coords, seg[(i, j)][1]))
-    return out
+    chosen = _best_partition(
+        len(positions),
+        costs,
+        max_components=max_components,
+        skip_penalty=skip_penalty,
+        share_boundary=share_boundary,
+    )
+    return [
+        _component(specimen, positions[first : last + 1], coords, alphas[(first, last)])
+        for first, last in chosen
+    ]
 
 
 # ---------------------------------------------------------------------------

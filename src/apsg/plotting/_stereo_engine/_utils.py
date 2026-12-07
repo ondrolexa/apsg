@@ -70,6 +70,113 @@ def _signed_area(xy):
     return 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)
 
 
+def _horizon_crossings(v, edges):
+    """Where the ring meets the horizon, for each edge in `edges`.
+
+    Returns the crossing points and, for each, the azimuth (relative to the
+    crossing) at which the ring leaves it into the visible hemisphere. The
+    latter orders crossings that coincide (rings crossing exactly on the
+    horizon).
+    """
+    n = len(v)
+    nodes, lean = [], []
+    for k, i in enumerate(edges):
+        a, b = v[i], v[(i + 1) % n]
+        t = a[2] / (a[2] - b[2])
+        node = a + t * (b - a)
+        node /= np.linalg.norm(node)
+        nodes.append(node)
+
+        is_entry = k % 2 == 0
+        if is_entry:
+            j, walk = (i + 1) % n, 1
+        else:
+            j, walk = i, -1
+        for _ in range(n):  # first vertex clearly above the horizon
+            if v[j, 2] >= 1e-6:
+                break
+            j = (j + walk) % n
+        turn = np.arctan2(v[j, 1], v[j, 0]) - np.arctan2(node[1], node[0])
+        lean.append((turn + np.pi) % (2 * np.pi) - np.pi)
+    return np.array(nodes), lean
+
+
+def _visible_runs(v, edges, nodes):
+    """The visible pieces: entry node 2r, vertices, exit node 2r + 1."""
+    n = len(v)
+    runs = []
+    for r in range(len(edges) // 2):
+        entry_edge, exit_edge = edges[2 * r], edges[2 * r + 1]
+        stop = exit_edge + 1
+        if exit_edge < entry_edge:
+            stop += n  # the run wraps around the end of the ring
+        index = np.arange(entry_edge + 1, stop) % n
+        runs.append(np.vstack([nodes[2 * r], v[index], nodes[2 * r + 1]]))
+    return runs
+
+
+def _inside_rim_arcs(v, phi, lean):
+    """The arcs of the primitive circle lying inside the region.
+
+    Arcs between neighbouring crossings alternate inside/outside (the region
+    flips at every crossing, also across a zero-width gap between coincident
+    ones). Returns ``partner[node]``, the node at the other end of its inside
+    arc, and ``sweep[a, b]``, the signed azimuth span of the arc from a to b.
+    """
+    order = np.lexsort((lean, np.round(phi / 1e-9)))
+    span = phi[order]
+    width = np.append(np.diff(span), span[0] + 2 * np.pi - span[-1])
+    widest = int(np.argmax(width))
+    # only the widest arc gets the (numerically safe) point test
+    middle = span[widest] + width[widest] / 2
+    widest_inside = _ring_contains(v, [np.cos(middle), np.sin(middle), 1e-6])
+
+    partner, sweep = {}, {}
+    for k in range(len(order)):
+        same_parity_as_widest = (k - widest) % 2 == 0
+        if widest_inside == same_parity_as_widest:
+            a, b = order[k], order[(k + 1) % len(order)]
+            partner[a], partner[b] = b, a
+            sweep[a, b], sweep[b, a] = width[k], -width[k]
+    return partner, sweep
+
+
+def _chain_loops(runs, phi, partner, sweep, step):
+    """Join the visible runs by the inside rim arcs into closed loops."""
+
+    def rim_arc(a, b):
+        """Points on the primitive circle from node a to node b."""
+        count = max(2, int(np.ceil(abs(sweep[a, b]) / np.radians(step))) + 1)
+        angles = phi[a] + np.linspace(0.0, sweep[a, b], count)
+        return np.column_stack([np.cos(angles), np.sin(angles), np.zeros(count)])
+
+    n_nodes = len(phi)
+    loops, seen = [], set()
+    for start in range(n_nodes):
+        if start in seen or start not in partner:
+            continue
+        loop, current = [], start
+        for _ in range(n_nodes):  # bounded: a bad pairing must not hang
+            seen.add(current)
+            run = runs[current // 2]
+            if current % 2 == 0:
+                end = current + 1
+            else:  # entered at the exit node, so walk the run backwards
+                run = run[::-1]
+                end = current - 1
+            seen.add(end)
+            loop.append(run)
+            next_node = partner.get(end)
+            if next_node is None:
+                break
+            loop.append(rim_arc(end, next_node))
+            current = next_node
+            if current == start:
+                break
+        loops.append(np.vstack(loop))
+    return loops
+
+
 def _clip_ring_to_hemisphere(ring, step=1.0):
     """Clip the region bounded by a closed ring of unit vectors to the visible
     hemisphere (``z >= 0``), for filling it in the projection.
@@ -112,7 +219,6 @@ def _clip_ring_to_hemisphere(ring, step=1.0):
           o                      o    the inside rim arc (the lower part
               o   o   o   o   o       of the primitive circle here)
     """
-    # 1. crossings of the horizon (nodes) and visible runs between them
     v = _as_vectors(ring).copy()
     v[np.abs(v[:, 2]) < 1e-9, 2] = 0.0  # points on the horizon count as visible
     v = _as_vectors(v)
@@ -121,86 +227,23 @@ def _clip_ring_to_hemisphere(ring, step=1.0):
         return [v]
     if not visible.any():
         # the region is either the whole visible hemisphere or none of it
-        return [_horizon_ring(step)] if _ring_contains(v, [0.0, 0.0, 1.0]) else []
+        if _ring_contains(v, [0.0, 0.0, 1.0]):
+            return [_horizon_ring(step)]
+        return []
 
+    # 1. cut the ring where it crosses the horizon
     n = len(v)
-    nxt = np.roll(np.arange(n), -1)
-    edges = np.flatnonzero(visible != visible[nxt])
+    next_index = np.roll(np.arange(n), -1)
+    edges = np.flatnonzero(visible != visible[next_index])
     # rotate so that the crossings start with an entry (hidden -> visible)
     if visible[edges[0]]:
         edges = np.roll(edges, -1)
-    nodes, lean = [], []
-    for k, i in enumerate(edges):  # the point where edge i -> i+1 meets the horizon
-        a, b = v[i], v[nxt[i]]
-        t = a[2] / (a[2] - b[2])
-        c = a + t * (b - a)
-        c /= np.linalg.norm(c)
-        nodes.append(c)
-        # azimuth at which the ring leaves the node into the visible hemisphere; it
-        # orders nodes that coincide (rings crossing exactly on the horizon)
-        entry = k % 2 == 0
-        j, walk = (nxt[i], 1) if entry else (i, -1)
-        for _ in range(n):
-            if v[j, 2] >= 1e-6:
-                break
-            j = (j + walk) % n
-        lean.append(
-            (np.arctan2(v[j, 1], v[j, 0]) - np.arctan2(c[1], c[0]) + np.pi)
-            % (2 * np.pi)
-            - np.pi
-        )
-    nodes = np.array(nodes)
-    m = len(edges) // 2
-    # visible runs: node 2r (entry) -> vertices -> node 2r + 1 (exit)
-    runs = []
-    for r in range(m):
-        i0, i1 = edges[2 * r], edges[2 * r + 1]
-        idx = np.arange(i0 + 1, i1 + 1 + (n if i1 < i0 else 0)) % n
-        runs.append(np.vstack([nodes[2 * r], v[idx], nodes[2 * r + 1]]))
+    nodes, lean = _horizon_crossings(v, edges)
+    runs = _visible_runs(v, edges, nodes)
 
-    # 2. arcs of the primitive circle between neighbouring crossings alternate
-    # inside/outside the region (the region flips at every crossing, also across a
-    # zero-width gap between coincident ones); the inside ones connect the runs
+    # 2. find which arcs of the primitive circle bound the region
     phi = np.arctan2(nodes[:, 1], nodes[:, 0])
-    order = np.lexsort((lean, np.round(phi / 1e-9)))
-    span = phi[order]
-    width = np.append(np.diff(span), span[0] + 2 * np.pi - span[-1])
-    widest = int(np.argmax(width))
-    # only the widest arc gets the (numerically safe) point test
-    mid = span[widest] + width[widest] / 2
-    widest_inside = _ring_contains(v, [np.cos(mid), np.sin(mid), 1e-6])
-    partner, sweep = {}, {}  # neighbouring node, signed azimuth span of the arc
-    for k in range(len(order)):
-        if widest_inside == ((k - widest) % 2 == 0):
-            a, b = order[k], order[(k + 1) % len(order)]
-            partner[a], partner[b] = b, a
-            sweep[a, b], sweep[b, a] = width[k], -width[k]
-
-    def rim_arc(a, b):
-        """Points on the primitive circle from node a to node b along the
-        inside arc between them."""
-        count = max(2, int(np.ceil(abs(sweep[a, b]) / np.radians(step))) + 1)
-        ang = phi[a] + np.linspace(0.0, sweep[a, b], count)
-        return np.column_stack([np.cos(ang), np.sin(ang), np.zeros(count)])
+    partner, sweep = _inside_rim_arcs(v, phi, lean)
 
     # 3. chain runs and inside rim arcs into closed loops
-    loops, seen = [], set()
-    for start in range(len(nodes)):
-        if start in seen or start not in partner:
-            continue
-        loop, cur = [], start
-        for _ in range(len(nodes)):  # bounded: a bad pairing must not hang
-            seen.add(cur)
-            run = runs[cur // 2] if cur % 2 == 0 else runs[cur // 2][::-1]
-            end = cur + 1 if cur % 2 == 0 else cur - 1
-            seen.add(end)
-            loop.append(run)
-            nxt_node = partner.get(end)
-            if nxt_node is None:
-                break
-            loop.append(rim_arc(end, nxt_node))
-            cur = nxt_node
-            if cur == start:
-                break
-        loops.append(np.vstack(loop))
-    return loops
+    return _chain_loops(runs, phi, partner, sweep, step)

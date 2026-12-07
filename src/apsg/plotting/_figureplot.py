@@ -71,6 +71,7 @@ class FigurePlot:
 
     # -- common protocol --------------------------------------------------
     def init_figure(self):
+        """Create the figure of the plot."""
         self.fig = plt.figure(
             figsize=self._kwargs["figsize"],
             dpi=apsg_conf.dpi,

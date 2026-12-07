@@ -36,11 +36,13 @@ def _positive(default, integer=False, minimum=0, strict=True):
     def check(v):
         if not isinstance(v, kind) or isinstance(v, bool):
             return False
-        return v > minimum if strict else v >= minimum
+        if strict:
+            return v > minimum
+        return v >= minimum
 
+    noun = "an integer" if integer else "a number"
     sign = ">" if strict else ">="
-    expect = f"{'an integer' if integer else 'a number'} {sign} {minimum}"
-    return _checked(default, check, expect)
+    return _checked(default, check, f"{noun} {sign} {minimum}")
 
 
 def _figsize(default):

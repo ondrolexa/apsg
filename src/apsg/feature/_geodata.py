@@ -397,6 +397,7 @@ class Pair:
 
     @property
     def rax(self):
+        """Rotation axis: the cross product of ``fvec`` and ``lvec``."""
         return self.fvec.cross(self.lvec)
 
     @property

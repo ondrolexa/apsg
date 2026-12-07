@@ -168,6 +168,7 @@ class PairSet(FeatureSet):
         }
 
     def label(self):
+        """Label used in plot legends."""
         return str(self)
 
     @classmethod
@@ -297,6 +298,61 @@ class PairSet(FeatureSet):
             ],
             name=name,
         )
+
+
+def _michael_rows(normal):
+    """The three rows of Michael's linear system for a fault plane `normal`.
+
+    They are the components of the shear traction
+    tau = sigma n - (n . sigma n) n (Michael 1984, eq. 2) on the plane with
+    normal n, written out for the unknowns s11, s12, s13, s22, s23 with
+    s33 = -(s11 + s22). The coefficients are frame independent (the same as in
+    Michael's eq. 3 and in SATSI).
+    """
+    nx, ny, nz = normal
+    return [
+        [
+            nx * (1 - nx**2 + nz**2),
+            ny * (1 - 2 * nx**2),
+            nz * (1 - 2 * nx**2),
+            -nx * (ny**2 - nz**2),
+            -2 * nx * ny * nz,
+        ],
+        [
+            -ny * (nx**2 - nz**2),
+            nx * (1 - 2 * ny**2),
+            -2 * nx * ny * nz,
+            ny * (1 - ny**2 + nz**2),
+            nz * (1 - 2 * ny**2),
+        ],
+        [
+            -nz * (1 + nx**2 - nz**2),
+            -2 * nx * ny * nz,
+            nx * (1 - 2 * nz**2),
+            -nz * (1 + ny**2 - nz**2),
+            ny * (1 - 2 * nz**2),
+        ],
+    ]
+
+
+def _michael_inversion(faults):
+    """Linear inversion for the deviatoric stress tensor components."""
+    faults = list(faults)
+    A = np.empty((3 * len(faults), 5))
+    d = np.empty(3 * len(faults))
+    for i, fault in enumerate(faults):
+        A[3 * i : 3 * i + 3] = _michael_rows(fault.fvec._coords)
+        d[3 * i : 3 * i + 3] = fault.lvec._coords
+
+    x, _, _, _ = np.linalg.lstsq(A, d, rcond=None)
+    s11, s12, s13, s22, s23 = x
+    s33 = -(s11 + s22)
+    solution = np.array([[s11, s12, s13], [s12, s22, s23], [s13, s23, s33]])
+    # Michael's n points from the footwall into the hanging wall and his
+    # stress is tension positive. Fault.fvec is the opposite normal (as
+    # in Stress3.fault, lvec = -tau(fvec)), so the solution is minus the
+    # tension-positive tensor, whatever stress_convention is active.
+    return Stress3._from_canonical(-solution)
 
 
 class FaultSet(PairSet):
@@ -525,62 +581,11 @@ class FaultSet(PairSet):
                 11517-11526.
         """
 
-        def solve_michael_inversion(faults):
-            """Linear inversion for the deviatoric stress tensor components."""
-            faults = list(faults)
-            n = len(faults)
-            A = np.empty((3 * n, 5))
-            d = np.empty(3 * n)
-
-            for i, f in enumerate(faults):
-                nx, ny, nz = f.fvec._coords
-                sx, sy, sz = f.lvec._coords
-                # Rows are the components of the shear traction
-                # tau = sigma n - (n . sigma n) n (Michael 1984, eq. 2) on the
-                # plane with normal n, written out for the unknowns
-                # s11, s12, s13, s22, s23 with s33 = -(s11 + s22). The
-                # coefficients are frame independent (the same as in
-                # Michael's eq. 3 and in SATSI).
-                A[3 * i : 3 * i + 3] = [
-                    [
-                        nx * (1 - nx**2 + nz**2),
-                        ny * (1 - 2 * nx**2),
-                        nz * (1 - 2 * nx**2),
-                        -nx * (ny**2 - nz**2),
-                        -2 * nx * ny * nz,
-                    ],
-                    [
-                        -ny * (nx**2 - nz**2),
-                        nx * (1 - 2 * ny**2),
-                        -2 * nx * ny * nz,
-                        ny * (1 - ny**2 + nz**2),
-                        nz * (1 - 2 * ny**2),
-                    ],
-                    [
-                        -nz * (1 + nx**2 - nz**2),
-                        -2 * nx * ny * nz,
-                        nx * (1 - 2 * nz**2),
-                        -nz * (1 + ny**2 - nz**2),
-                        ny * (1 - 2 * nz**2),
-                    ],
-                ]
-                d[3 * i : 3 * i + 3] = [sx, sy, sz]
-            x, _, _, _ = np.linalg.lstsq(A, d, rcond=None)
-            s11, s12, s13, s22, s23 = x
-            s33 = -(s11 + s22)
-            solution = np.array([[s11, s12, s13], [s12, s22, s23], [s13, s23, s33]])
-            # Michael's n points from the footwall into the hanging wall and his
-            # stress is tension positive. Fault.fvec is the opposite normal (as
-            # in Stress3.fault, lvec = -tau(fvec)), so the solution is minus the
-            # tension-positive tensor, whatever stress_convention is active.
-            return Stress3._from_canonical(-solution)
-
         if not bootstrap:
-            return solve_michael_inversion(self)
-        else:
-            return Stress3Set(
-                [solve_michael_inversion(sample) for sample in self.bootstrap(n=n)]
-            )
+            return _michael_inversion(self)
+        return Stress3Set(
+            [_michael_inversion(sample) for sample in self.bootstrap(n=n)]
+        )
 
     def angular_misfit(self, sigma):
         """Angular misfit (°) between observed slip and predicted shear-traction direction.

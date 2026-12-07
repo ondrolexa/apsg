@@ -62,6 +62,7 @@ class Vector(ABC):
         return np.array(self._coords, dtype=dtype)
 
     def to_json(self):
+        """Return as JSON dict."""
         return {
             "datatype": type(self).__name__,
             "args": (self._coords,),
@@ -126,11 +127,11 @@ class Vector(ABC):
 
     @abstractmethod
     def dot(self, other):
-        pass
+        """Scalar product with `other`."""
 
     @abstractmethod
     def normalized(self):
-        pass
+        """Unit vector of the same direction."""
 
     def label(self):
         """Return label."""
@@ -381,6 +382,7 @@ class Axial2(Vector2):  # Do we need it?
         return type(self)(np.subtract(other, self))
 
     def dot(self, other):
+        """Absolute scalar product, as the sign of an axis is arbitrary."""
         return abs(super().dot(other))
 
 
@@ -656,4 +658,5 @@ class Axial3(Vector3):
         return type(self)(np.subtract(other, self))
 
     def dot(self, other):
+        """Absolute scalar product, as the sign of an axis is arbitrary."""
         return abs(super().dot(other))

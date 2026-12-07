@@ -14,6 +14,36 @@ from apsg.feature._container import FaultSet, FoliationSet, LineationSet, PairSe
 from apsg.feature._geodata import Fault, Foliation, Lineation, Pair
 
 
+def _name_matches(name, exact, contains):
+    """Whether `name` passes the exact and the case-insensitive substring filter."""
+    if exact is not None and name != exact:
+        return False
+    return contains is None or contains.casefold() in name.casefold()
+
+
+def _pair_from_geodata(fol_gd, lin_gd, unit_names):
+    """``Pair`` of two linked geodata rows, None if they misfit too much."""
+    fazi, finc = fol_gd["value"]["args"]
+    lazi, linc = lin_gd["value"]["args"]
+    rock_row = fol_gd["_rock"]
+    attrs = {
+        "fol_id": fol_gd["id"],
+        "lin_id": lin_gd["id"],
+        "rock_id": fol_gd["rock_id"],
+        "site_id": rock_row["site_id"],
+        "site": fol_gd["_site"]["name"],
+        "rock": rock_row["name"],
+        "unit": unit_names.get(rock_row.get("unit_id")),
+    }
+    # Pair only warns about a large misfit; turn that into a rejection
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        try:
+            return Pair(fazi, finc, lazi, linc, **attrs)
+        except UserWarning:
+            return None
+
+
 class WebSDBSession:
     """
     REST API interface to a websdb project.
@@ -256,39 +286,31 @@ class WebSDBSession:
 
         site_by_id = {s["id"]: s for s in self.sites()}
         rock_by_id = {r["id"]: r for r in rocks}
-        tag_set = set(tags) if tags else None
+        wanted_tags = set(tags) if tags else None
 
-        def name_matches(name, exact, contains):
-            return (exact is None or name == exact) and (
-                contains is None or contains.casefold() in name.casefold()
-            )
-
-        def unit_matches(row_unit_id):
-            return (unit_id is None or row_unit_id == unit_id) and (
-                unit_ids is None or row_unit_id in unit_ids
-            )
-
-        def tags_match(value):
-            # any of the requested tags is enough
-            row_tags = value.get("kwargs", {}).get("tags", [])
-            return tag_set is None or not tag_set.isdisjoint(row_tags)
-
-        out = []
+        matches = []
         for gd in geodata:
             value = gd.get("value") or {}
             if value.get("datatype") != datatype:
                 continue
             rock_row = rock_by_id.get(gd["rock_id"])
             site_row = site_by_id.get(rock_row["site_id"]) if rock_row else None
-            if (
-                site_row is not None
-                and name_matches(site_row["name"], site, site_contains)
-                and name_matches(rock_row["name"], rock, rock_contains)
-                and unit_matches(rock_row.get("unit_id"))
-                and tags_match(value)
-            ):
-                out.append(dict(gd, _rock=rock_row, _site=site_row))
-        return out
+            if site_row is None:
+                continue
+
+            row_unit_id = rock_row.get("unit_id")
+            row_tags = value.get("kwargs", {}).get("tags", [])
+            is_site_wanted = _name_matches(site_row["name"], site, site_contains)
+            is_rock_wanted = _name_matches(rock_row["name"], rock, rock_contains)
+            is_unit_wanted = (unit_id is None or row_unit_id == unit_id) and (
+                unit_ids is None or row_unit_id in unit_ids
+            )
+            # any of the requested tags is enough
+            has_wanted_tag = wanted_tags is None or not wanted_tags.isdisjoint(row_tags)
+
+            if is_site_wanted and is_rock_wanted and is_unit_wanted and has_wanted_tag:
+                matches.append(dict(gd, _rock=rock_row, _site=site_row))
+        return matches
 
     @staticmethod
     def _make_attrs(gd, unit_names, structype_names):
@@ -472,63 +494,31 @@ class WebSDBSession:
         (``ptags``/``ltags`` apply to the planar/linear half respectively) - a pair
         whose partner half doesn't pass its own filter is silently excluded.
         """
-
-        fol_rows = self._fetch_filtered_geodata(
-            "Foliation",
-            site=site,
-            site_contains=site_contains,
-            rock=rock,
-            rock_contains=rock_contains,
-            unit=unit,
-            units=units,
-            tags=ptags,
-            structype=structype,
-        )
-        lin_rows = self._fetch_filtered_geodata(
-            "Lineation",
-            site=site,
-            site_contains=site_contains,
-            rock=rock,
-            rock_contains=rock_contains,
-            unit=unit,
-            units=units,
-            tags=ltags,
-            structype=structype,
-        )
+        filters = {
+            "site": site,
+            "site_contains": site_contains,
+            "rock": rock,
+            "rock_contains": rock_contains,
+            "unit": unit,
+            "units": units,
+            "structype": structype,
+        }
+        fol_rows = self._fetch_filtered_geodata("Foliation", tags=ptags, **filters)
+        lin_rows = self._fetch_filtered_geodata("Lineation", tags=ltags, **filters)
         lin_by_id = {gd["id"]: gd for gd in lin_rows}
         unit_names, _ = self._name_lookups()
 
         pairs = []
         for fol_gd in fol_rows:
-            partner_id = fol_gd.get("pair_id")
-            if partner_id is None:
-                continue
-            lin_gd = lin_by_id.get(partner_id)
+            # None when unpaired, or the partner was removed by the filters
+            lin_gd = lin_by_id.get(fol_gd.get("pair_id"))
             if lin_gd is None:
                 continue
-            fazi, finc = fol_gd["value"]["args"]
-            lazi, linc = lin_gd["value"]["args"]
-            rock_row = fol_gd["_rock"]
-            attrs = {
-                "fol_id": fol_gd["id"],
-                "lin_id": lin_gd["id"],
-                "rock_id": fol_gd["rock_id"],
-                "site_id": rock_row["site_id"],
-                "site": fol_gd["_site"]["name"],
-                "rock": rock_row["name"],
-                "unit": unit_names.get(rock_row.get("unit_id")),
-            }
-            misfit = False
-            with warnings.catch_warnings():
-                warnings.simplefilter("error")
-                try:
-                    pair = Pair(fazi, finc, lazi, linc, **attrs)
-                except UserWarning:
-                    misfit = True
-            if misfit:
+            pair = _pair_from_geodata(fol_gd, lin_gd, unit_names)
+            if pair is None:
                 warnings.warn(
                     f"Skipping pair (geodata ids {fol_gd['id']}/{lin_gd['id']}) on "
-                    f"rock {rock_row['name']!r}: misfit angle exceeds 20 degrees."
+                    f"rock {fol_gd['_rock']['name']!r}: misfit angle exceeds 20 degrees."
                 )
                 continue
             pairs.append(pair)
@@ -938,16 +928,13 @@ class WebSDBSession:
         ``_attrs['fol_id']``/``['lin_id']`` (i.e. came from ``pairset()`` or
         ``add_pair()``).
         """
-
         self._require_write()
         fol_id = self._id_of(pair, "fol_id")
         lin_id = self._id_of(pair, "lin_id")
-        if (
-            fazi is not None
-            or finc is not None
-            or description is not None
-            or tags is not None
-        ):
+
+        # description and tags are shared, so they update both measurements
+        has_shared_change = description is not None or tags is not None
+        if has_shared_change or fazi is not None or finc is not None:
             self.update_fol(
                 fol_id,
                 azimuth=fazi,
@@ -955,12 +942,7 @@ class WebSDBSession:
                 description=description,
                 tags=tags,
             )
-        if (
-            lazi is not None
-            or linc is not None
-            or description is not None
-            or tags is not None
-        ):
+        if has_shared_change or lazi is not None or linc is not None:
             self.update_lin(
                 lin_id,
                 azimuth=lazi,
@@ -968,6 +950,7 @@ class WebSDBSession:
                 description=description,
                 tags=tags,
             )
+
         fol_gd = self._t.request("GET", f"/api/geodata/{fol_id}")
         lin_gd = self._t.request("GET", f"/api/geodata/{lin_id}")
         new_fazi, new_finc = fol_gd["value"]["args"]

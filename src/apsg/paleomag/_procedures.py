@@ -62,6 +62,37 @@ def _intensity(step):
     return float(abs(step.M))
 
 
+def _susceptibility_estimate(specimen):
+    """NRM intensity normalized by the first measured susceptibility."""
+    k = next((s.k for s in specimen.steps if s.k is not None), None)
+    if k is None or not np.isfinite(k) or k <= 0:
+        raise ValueError(f"{specimen.name}: no positive susceptibility `k` in steps")
+    nrm = _intensity(specimen.steps[0])
+    return RPIEstimate(
+        "susceptibility",
+        nrm / k,
+        None,
+        None,
+        None,
+        np.array([0.0]),
+        np.array([nrm]),
+        np.array([k]),
+    )
+
+
+def _normalizer_series(specimen, normalizer, method):
+    """The steps the NRM demagnetization is compared with."""
+    if method == "af":
+        if normalizer is None:
+            raise ValueError("method 'af' needs the normalizer specimen")
+        return list(normalizer.steps)
+    source = normalizer or specimen
+    series = [s for s in source.arm if s.treatment in ("arm", None)]
+    if not series:
+        raise ValueError(f"{source.name}: no ARM steps")
+    return series
+
+
 def relative_paleointensity(
     specimen, normalizer=None, method="susceptibility", min_level=None, max_level=None
 ):
@@ -94,37 +125,15 @@ def relative_paleointensity(
     if not specimen.steps:
         raise ValueError(f"{specimen.name}: no steps")
     if method == "susceptibility":
-        k = next((s.k for s in specimen.steps if s.k is not None), None)
-        if k is None or not np.isfinite(k) or k <= 0:
-            raise ValueError(
-                f"{specimen.name}: no positive susceptibility `k` in steps"
-            )
-        nrm = _intensity(specimen.steps[0])
-        return RPIEstimate(
-            method,
-            nrm / k,
-            None,
-            None,
-            None,
-            np.array([0.0]),
-            np.array([nrm]),
-            np.array([k]),
-        )
-    if method == "af":
-        if normalizer is None:
-            raise ValueError("method 'af' needs the normalizer specimen")
-        series = list(normalizer.steps)
-    else:
-        series = [
-            s for s in (normalizer or specimen).arm if s.treatment in ("arm", None)
-        ]
-        if not series:
-            raise ValueError(f"{(normalizer or specimen).name}: no ARM steps")
-    lo = -np.inf if min_level is None else min_level - 1e-10
-    hi = np.inf if max_level is None else max_level + 1e-10
+        return _susceptibility_estimate(specimen)
+
+    series = _normalizer_series(specimen, normalizer, method)
+    lowest = -np.inf if min_level is None else min_level - 1e-10
+    highest = np.inf if max_level is None else max_level + 1e-10
+
     levels, nrm, norm = [], [], []
     for step in specimen.steps:
-        if not lo <= step.level <= hi:
+        if not lowest <= step.level <= highest:
             continue
         match = next((s for s in series if abs(s.level - step.level) < 1e-6), None)
         if match is None or _intensity(match) <= 0:
@@ -137,9 +146,12 @@ def relative_paleointensity(
             f"{specimen.name}: no treatment level shared with the normalizer"
         )
     nrm, norm = np.array(nrm), np.array(norm)
+
     slope = r = r2 = float("nan")
-    if len(levels) > 1 and np.ptp(norm) > 0 and np.ptp(nrm) > 0:
+    can_regress = len(levels) > 1 and np.ptp(norm) > 0 and np.ptp(nrm) > 0
+    if can_regress:
         fit = stats.linregress(norm, nrm)
+        # NRM decays while the ARM is acquired, so that slope is negative
         slope = -fit.slope if method == "arm_acquisition" else fit.slope
         r, r2 = fit.rvalue, fit.rvalue**2
     return RPIEstimate(

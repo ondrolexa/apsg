@@ -410,6 +410,354 @@ def _read_lines(filename):
     return text.split("\x1a")[0].splitlines()
 
 
+def _first_line_numbers(numbers):
+    """The first three line numbers of a warning about skipped lines."""
+    shown = ", ".join(map(str, numbers[:3]))
+    if len(numbers) > 3:
+        shown += ", ..."
+    return shown
+
+
+def _direction_or_none(dec, inc):
+    """Unit vector of a printed direction, None when a value is missing."""
+    if dec is None or inc is None:
+        return None
+    return _dir(dec, inc)
+
+
+# ---------------------------------------------------------------------------
+# Principal component analysis
+# ---------------------------------------------------------------------------
+
+
+def _check_pca_options(kind, anchor, origin):
+    if kind not in ("line", "plane"):
+        raise ValueError(f"kind must be 'line' or 'plane', got {kind!r}")
+    if anchor not in (False, True, "last"):
+        raise ValueError(f"anchor must be False, True or 'last', got {anchor!r}")
+    if anchor == "last" and kind != "line":
+        raise ValueError("anchor='last' applies to lines only")
+    if origin and (anchor or kind != "line"):
+        raise ValueError("origin applies to free line fits only")
+
+
+def _pca_tensor(vectors, anchor, origin):
+    """Orientation tensor of the points about the pivot of the fit, and the pivot."""
+    points = vectors
+    if origin:
+        points = np.vstack([vectors, np.zeros(3)])
+
+    if anchor == "last":
+        center = vectors[-1]
+    else:
+        center = points.mean(axis=0)
+
+    if anchor is True:
+        deviations = points  # the pivot is the origin itself
+    else:
+        deviations = points - center
+
+    # the direction and the MAD do not depend on the scale; the eigenvalues
+    # of a tensor of weak vectors (< 1e-4 A/m) would be rounded to zero
+    scale = float(np.abs(deviations).max())
+    if scale == 0:
+        raise ValueError("the selected vectors are identical, no line or plane")
+    deviations = deviations / scale
+    tensor = OrientationTensor3(deviations.T @ deviations / len(deviations))
+    return tensor, center
+
+
+def _point_along(vector, reference):
+    """`vector` or its antipode, whichever is closer to `reference`."""
+    if np.dot(vector, reference) < 0:
+        return -vector
+    return vector
+
+
+# ---------------------------------------------------------------------------
+# PMD files
+# ---------------------------------------------------------------------------
+
+
+def _pmd_orientation_line(lines, filename):
+    """Index of the orientation line and its values ``a, b, s, d, v``."""
+    for index, line in enumerate(lines):
+        if "a=" in line and "b=" in line:
+            break
+    else:
+        raise ValueError(f"{filename}: no orientation line (a=, b=, ...) found")
+
+    values = {key: float(value) for key, value in _PMD_HEAD.findall(lines[index])}
+    missing = {"a", "b", "s", "d", "v"} - set(values)
+    if missing:
+        raise ValueError(f"{filename}: missing {sorted(missing)} in orientation line")
+    if values["v"] <= 0:
+        raise ValueError(f"{filename}: volume v={values['v']:g} must be positive")
+    return index, values
+
+
+def _pmd_date(head):
+    """Measurement date of the orientation line, None if absent or invalid."""
+    match = _PMD_DATE.search(head)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(" ".join(match.group(1).split()), "%m-%d-%Y %H:%M")
+    except ValueError:
+        return None
+
+
+def _read_pmd_rows(lines, start, volume):
+    """Parse the data rows from line index `start`.
+
+    Returns the steps, their printed geographic and tilt-corrected directions
+    and the numbers of the lines that are not data rows.
+    """
+    steps, geo, tilt, skipped = [], [], [], []
+    for line_number, line in enumerate(lines[start:], start=start + 1):
+        match = _PMD_ROW.match(line)
+        if not match:
+            if line.strip():
+                skipped.append(line_number)
+            continue
+        label = match["label"].strip()
+        moment = np.array([float(match[axis]) for axis in "xyz"])
+
+        # up to five numbers (Dg Ig Ds Is a95), the comment starts at the first
+        # field that is not one
+        fields = match["rest"].split(None, 5)
+        values = []
+        for field_text in fields[:5]:
+            value = _float(field_text)
+            if value is None:
+                break
+            values.append(value)
+        comment = " ".join(fields[len(values) :]).strip()
+        values += [None] * (5 - len(values))
+        dg, ig, ds, is_, a95 = values
+
+        if a95 is None:
+            a95 = 0.0
+        steps.append(
+            DemagStep(
+                label,
+                _level(label),
+                Vector3(moment / volume),
+                a95=a95,
+                comment=comment,
+            )
+        )
+        geo.append(_direction_or_none(dg, ig))
+        tilt.append(_direction_or_none(ds, is_))
+    return steps, geo, tilt, skipped
+
+
+def _detect_pmd_dialect(trials, stored_geo, stored_tilt, filename):
+    """The dialect whose specimen best reproduces the printed directions.
+
+    `trials` maps each dialect name to the specimen read that way. Standard PMD
+    is returned when there is nothing to compare with.
+    """
+    best, best_misfit, has_columns = "pmd", np.inf, False
+    for name, specimen in trials.items():
+        errors = []
+        for computed, stored in (
+            (specimen.geo, stored_geo),
+            (specimen.tilt, stored_tilt),
+        ):
+            pairs = [(c, s) for c, s in zip(computed, stored) if s is not None]
+            if pairs:
+                errors.append(np.median(_angles(*zip(*pairs))))
+        if errors:
+            has_columns = True
+        misfit = float(np.sum(errors)) if errors else 0.0
+        if misfit < best_misfit:
+            best, best_misfit = name, misfit
+
+    # stacklevel 3 points at the caller of Specimen.from_pmd
+    if not has_columns:
+        warnings.warn(
+            f"{filename}: no Dg/Ig/Ds/Is columns to tell standard PMD from "
+            "Remasoft PMD; read as standard PMD (pass dialect='remasoft' "
+            "for a Remasoft export)",
+            stacklevel=3,
+        )
+    elif best_misfit > 2:
+        warnings.warn(
+            f"{filename}: orientation does not reproduce the Dg/Ig and Ds/Is "
+            f"columns (misfit {best_misfit:.1f} deg); read as {best!r} PMD",
+            stacklevel=3,
+        )
+    return best
+
+
+# ---------------------------------------------------------------------------
+# RS3 files
+# ---------------------------------------------------------------------------
+
+
+def _rs3_split_lines(filename):
+    """Non-blank lines as ``(line number, text)`` and the units line."""
+    numbered = [
+        (i, line)
+        for i, line in enumerate(_read_lines(filename), start=1)
+        if line.strip()
+    ]
+    is_rs3 = (
+        len(numbered) >= 3
+        and "SDec" in numbered[0][1]
+        and numbered[2][1].lstrip().upper().startswith("ID")
+    )
+    if not is_rs3:
+        raise ValueError(
+            f"{filename}: not an RS3 file (expected a column line with SDec, "
+            "the specimen line and a units line starting with ID)"
+        )
+    return numbered, numbered[2][1]
+
+
+def _rs3_orientation(header, filename):
+    """Orientation fields of the specimen line.
+
+    Returns the ``azimuth``, ``hade``, ``bedding`` and ``foldaxis`` of the
+    specimen and the angle by which its vectors are turned about the z axis.
+    """
+    sdec, sinc, bdec, binc, fdec, finc = (
+        _float(header[start : start + 6].strip()) for start in range(74, 110, 6)
+    )
+    is_oriented = sdec is not None and sinc is not None
+    # stacklevel 3 points at the caller of Specimen.from_rs3
+    if not is_oriented:
+        warnings.warn(
+            f"{filename}: no core orientation (SDec, SInc), the specimen is "
+            "taken as unoriented",
+            stacklevel=3,
+        )
+    codes = [
+        _float(header[start : start + 3].strip()) for start in (110, 113, 116, 119)
+    ]
+    if all(code is None for code in codes):
+        warnings.warn(
+            f"{filename}: no orientation parameters P1-P4, assuming 12 0 12 0",
+            stacklevel=3,
+        )
+        codes = [12, 0, 12, 0]
+    p1, p2, p3, p4 = (int(code or 0) for code in codes)
+    azimuth, hade, spin, dipdir = _agico_orientation(
+        p1, p2, p3, p4, sdec or 0.0, sinc or 0.0, bdec, source=filename
+    )
+    if not is_oriented:
+        azimuth, hade = 0.0, 0.0
+
+    bedding = Vector3(_UP)
+    if bdec is not None and binc is not None:
+        bedding = bedding_vector(dipdir, binc)
+    foldaxis = None
+    if fdec is not None and finc is not None:
+        foldaxis = Lineation(fdec, finc)
+    orientation = {
+        "azimuth": azimuth,
+        "hade": hade,
+        "bedding": bedding,
+        "foldaxis": foldaxis,
+    }
+    return orientation, spin
+
+
+def _read_rs3_steps(rows, spin):
+    """Parse the step rows.
+
+    Returns the steps, their printed geographic and tilt-corrected directions
+    and the numbers of the rows without intensity or direction.
+    """
+    steps, geo, tilt, skipped = [], [], [], []
+    for line_number, row in rows:
+        row_id = row[0:2].strip()
+        level_text = row[3:13].strip()
+        intensity = _float(row[13:27].strip())
+        dec = _float(row[27:33].strip())
+        inc = _float(row[33:39].strip())
+        if intensity is None or dec is None or inc is None:
+            skipped.append(line_number)
+            continue
+
+        if row_id == "N":
+            label = "NRM"
+        elif row_id in ("M", "A"):
+            label = f"M{level_text}"
+        else:
+            label = f"{row_id}{level_text}"
+
+        steps.append(
+            DemagStep(
+                label,
+                _float(level_text, _level(label)),
+                _spin(Vector3(intensity * _dir(dec, inc)), spin),
+                a95=_float(row[75:81].strip(), 0.0),
+                k=_float(row[81:95].strip()),
+                comment=row[115:].strip(),
+            )
+        )
+        for printed, column in ((geo, 39), (tilt, 51)):
+            printed_dec = _float(row[column : column + 6])
+            printed_inc = _float(row[column + 6 : column + 12])
+            printed.append(_direction_or_none(printed_dec, printed_inc))
+    return steps, geo, tilt, skipped
+
+
+def _rs3_demag(units, rows, steps):
+    """Demagnetization type from the units, else the row IDs, levels or labels."""
+    if "mT" in units:
+        return "af"
+    if "C" in units:
+        return "thermal"
+    # the rows of Remasoft files are all "M", whatever the treatment
+    row_ids = {row[0:2].strip() for _, row in rows}
+    if "T" in row_ids:
+        return "thermal"
+    from_levels = _demag_from_levels([step.level for step in steps])
+    return from_levels or _demag_from_labels([step.label for step in steps])
+
+
+def _as_thermal_step(step):
+    """Relabel an ``M<level>`` step of a thermal series to ``T<level>``."""
+    if step.label.startswith("M") and step.label[1:2].isdigit():
+        return replace(step, label="T" + step.label[1:])
+    return step
+
+
+def _rs3_fit_options(row_id, note):
+    """``Specimen.pca`` options of a component row and its Note column."""
+    if row_id != "C":  # a great circle is a plane through the origin
+        return {"kind": "plane", "anchor": True, "origin": False}
+
+    flags = note.upper()
+    if flags not in ("O", "A", "OA", "AO"):
+        flags = ""  # some other remark
+    includes_origin = "O" in flags
+    anchored = "A" in flags
+
+    if anchored and includes_origin:
+        return {"kind": "line", "anchor": True, "origin": False}
+    if anchored:
+        return {"kind": "line", "anchor": "last", "origin": False}
+    return {"kind": "line", "anchor": False, "origin": includes_origin}
+
+
+def _rs3_refit_mismatch(row, component):
+    """Description of how a refit differs from the printed row, or None."""
+    dec = _float(row[27:33].strip())
+    inc = _float(row[33:39].strip())
+    mad = _float(row[75:81].strip())
+    if dec is None or inc is None or mad is None:
+        return None
+    angle = float(_angles([np.asarray(component.vector)], [_dir(dec, inc)])[0])
+    angle = min(angle, 180 - angle)  # the sense of the line is not compared
+    if angle <= 1 and abs(component.mad - mad) <= 1:
+        return None
+    return f"{angle:.1f} deg, MAD {mad:.1f} printed, {component.mad:.1f} fitted"
+
+
 # ---------------------------------------------------------------------------
 # Specimen
 # ---------------------------------------------------------------------------
@@ -637,50 +985,38 @@ class Specimen:
                 analysis of palaeomagnetic data. Geophysical Journal of the
                 Royal Astronomical Society 62, 699-718.
         """
-        if kind not in ("line", "plane"):
-            raise ValueError(f"kind must be 'line' or 'plane', got {kind!r}")
-        if anchor not in (False, True, "last"):
-            raise ValueError(f"anchor must be False, True or 'last', got {anchor!r}")
-        if anchor == "last" and kind != "line":
-            raise ValueError("anchor='last' applies to lines only")
-        if origin and (anchor or kind != "line"):
-            raise ValueError("origin applies to free line fits only")
+        _check_pca_options(kind, anchor, origin)
         sub = self if steps is None else self[steps]
         if isinstance(sub, DemagStep):
             raise TypeError("pca needs a selection of steps, not a single step")
-        n_min = (2 if kind == "line" else 3) - int(anchor is True)
+
+        n_min = 2 if kind == "line" else 3
+        if anchor is True:
+            n_min -= 1  # the origin already fixes one point
         if len(sub) < n_min:
             raise ValueError(f"{kind} fit needs at least {n_min} steps")
-        X = np.asarray(sub.V, dtype=float)
-        P = np.vstack([X, np.zeros(3)]) if origin else X
-        center = X[-1] if anchor == "last" else P.mean(axis=0)
-        Y = P if anchor is True else P - center
-        # the direction and the MAD do not depend on the scale; the eigenvalues
-        # of a tensor of weak vectors (< 1e-4 A/m) would be rounded to zero
-        scale = float(np.abs(Y).max())
-        if scale == 0:
-            raise ValueError("the selected vectors are identical, no line or plane")
-        Y = Y / scale
-        T = OrientationTensor3(Y.T @ Y / len(Y))
+
+        vectors = np.asarray(sub.V, dtype=float)
+        tensor, center = _pca_tensor(vectors, anchor, origin)
+        dang = None
         if kind == "line":
-            v = np.asarray(T.V1, dtype=float)
-            ref = center if anchor is True or len(X) < 2 else X[0] - X[-1]
-            if np.dot(v, ref) < 0:
-                v = -v
-            mad = T.MAD_l
-            dang = None
-            if not anchor and not origin and np.linalg.norm(center) > 0:
-                dang = float(_angles([v], [center])[0])
+            mad = tensor.MAD_l
+            if anchor is True or len(vectors) < 2:
+                sense = center
+            else:
+                sense = vectors[0] - vectors[-1]
+            direction = _point_along(np.asarray(tensor.V1, dtype=float), sense)
+            is_free_fit = not anchor and not origin
+            if is_free_fit and np.linalg.norm(center) > 0:
+                dang = float(_angles([direction], [center])[0])
         else:
-            v = np.asarray(T.V3, dtype=float)
-            ref = np.cross(X[0], X[-1])
-            if np.dot(v, ref) < 0:
-                v = -v
-            mad = T.MAD_p
-            dang = None
-        comp = Component(
+            mad = tensor.MAD_p
+            sense = np.cross(vectors[0], vectors[-1])
+            direction = _point_along(np.asarray(tensor.V3, dtype=float), sense)
+
+        component = Component(
             kind,
-            Vector3(v),
+            Vector3(direction),
             float(mad),
             dang,
             len(sub),
@@ -690,8 +1026,8 @@ class Specimen:
             levels=(float(np.min(sub.levels)), float(np.max(sub.levels))),
         )
         if coords == "specimen":
-            return comp
-        return comp.transform(self.rotation(coords), coords)
+            return component
+        return component.transform(self.rotation(coords), coords)
 
     def interpret(self, name, steps=None, *, kind="line", anchor=False, origin=False):
         """Fit a component by `pca` and store it under `name`.
@@ -922,106 +1258,48 @@ class Specimen:
         if dialect not in (None, "pmd", "remasoft"):
             raise ValueError(f"dialect must be 'pmd' or 'remasoft', not {dialect!r}")
         lines = [ln.translate(_PMD_GREEK) for ln in _read_lines(filename)]
-        ih = next((i for i, ln in enumerate(lines) if "a=" in ln and "b=" in ln), None)
-        if ih is None:
-            raise ValueError(f"{filename}: no orientation line (a=, b=, ...) found")
-        head = lines[ih]
-        o = {k: float(v) for k, v in _PMD_HEAD.findall(head)}
-        missing = {"a", "b", "s", "d", "v"} - set(o)
-        if missing:
-            raise ValueError(
-                f"{filename}: missing {sorted(missing)} in orientation line"
-            )
-        if o["v"] <= 0:
-            raise ValueError(f"{filename}: volume v={o['v']:g} must be positive")
-        name = head[: head.index("a=")].strip()
-        title = lines[ih - 1].strip() if ih > 0 else ""
+        head_index, orientation = _pmd_orientation_line(lines, filename)
+        head = lines[head_index]
+        title = lines[head_index - 1].strip() if head_index > 0 else ""
         site = title.split("/")[0].strip() if "/" in title else ""
-        dm = _PMD_DATE.search(head)
-        date = None
-        if dm:
-            try:
-                date = datetime.strptime(
-                    " ".join(dm.group(1).split()), "%m-%d-%Y %H:%M"
-                )
-            except ValueError:
-                date = None
-        steps, dg, ds, skipped = [], [], [], []
-        for i, ln in enumerate(lines[ih + 2 :], start=ih + 3):
-            m = _PMD_ROW.match(ln)
-            if not m:
-                if ln.strip():
-                    skipped.append(i)
-                continue
-            label = m["label"].strip()
-            xyz = np.array([float(m["x"]), float(m["y"]), float(m["z"])])
-            rest = m["rest"].split(None, 5)
-            vals = [_float(t) for t in rest[:5]]
-            nvals = next((i for i, v in enumerate(vals) if v is None), len(vals))
-            vals = vals[:nvals] + [None] * (5 - nvals)
-            comment = " ".join(rest[nvals:]).strip()
-            steps.append(
-                DemagStep(
-                    label,
-                    _level(label),
-                    Vector3(xyz / o["v"]),
-                    a95=vals[4] if vals[4] is not None else 0.0,
-                    comment=comment,
-                )
-            )
-            dg.append(None if None in vals[0:2] else _dir(vals[0], vals[1]))
-            ds.append(None if None in vals[2:4] else _dir(vals[2], vals[3]))
+
+        # data rows start after the orientation line and the column header
+        rows = _read_pmd_rows(lines, head_index + 2, orientation["v"])
+        steps, stored_geo, stored_tilt, skipped = rows
         if not steps:
             raise ValueError(f"{filename}: no data rows found")
         if skipped:
-            shown = ", ".join(map(str, skipped[:3])) + (
-                ", ..." if len(skipped) > 3 else ""
-            )
             warnings.warn(
                 f"{filename}: {len(skipped)} lines are not data rows and were "
-                f"skipped (lines {shown})",
+                f"skipped (lines {_first_line_numbers(skipped)})",
                 stacklevel=2,
             )
+
+        a, b = orientation["a"], orientation["b"]
+        s, d = orientation["s"], orientation["d"]
+        # (core azimuth, hade, bedding) as each dialect reads the same header
         dialects = {
-            "pmd": (o["a"], o["b"], bedding_vector(o["s"] + 90, o["d"])),
-            "remasoft": (o["a"] + 180, o["b"], bedding_vector(o["s"], o["d"])),
+            "pmd": (a, b, bedding_vector(s + 90, d)),
+            "remasoft": (a + 180, b, bedding_vector(s, d)),
         }
-        best, misfit, comparable = dialect or "pmd", np.inf, False
-        for key, (a, b, bed) in dialects.items() if dialect is None else ():
-            spec = cls(steps=steps, azimuth=a, hade=b, bedding=bed)
-            err = []
-            for computed, stored in ((spec.geo, dg), (spec.tilt, ds)):
-                pairs = [(c, s) for c, s in zip(computed, stored) if s is not None]
-                if pairs:
-                    err.append(np.median(_angles(*zip(*pairs))))
-            comparable = comparable or bool(err)
-            score = float(np.sum(err)) if err else 0.0
-            if score < misfit:
-                best, misfit = key, score
-        if dialect is None and not comparable:
-            warnings.warn(
-                f"{filename}: no Dg/Ig/Ds/Is columns to tell standard PMD from "
-                "Remasoft PMD; read as standard PMD (pass dialect='remasoft' "
-                "for a Remasoft export)",
-                stacklevel=2,
-            )
-        elif dialect is None and misfit > 2:
-            warnings.warn(
-                f"{filename}: orientation does not reproduce the Dg/Ig and Ds/Is "
-                f"columns (misfit {misfit:.1f} deg); read as {best!r} PMD",
-                stacklevel=2,
-            )
-        a, b, bed = dialects[best]
+        if dialect is None:
+            trials = {
+                key: cls(steps=steps, azimuth=azi, hade=hade, bedding=bed)
+                for key, (azi, hade, bed) in dialects.items()
+            }
+            dialect = _detect_pmd_dialect(trials, stored_geo, stored_tilt, filename)
+
+        azimuth, hade, bedding = dialects[dialect]
         return cls(
-            name=name,
+            name=head[: head.index("a=")].strip(),
             steps=steps,
             demag=demag or _demag_from_labels([s.label for s in steps]),
-            azimuth=a % 360,
-            hade=b,
-            bedding=bed,
-            volume=o["v"],
+            azimuth=azimuth % 360,
+            hade=hade,
+            bedding=bedding,
+            volume=orientation["v"],
             site=site,
-            date=date,
+            date=_pmd_date(head),
             filename=str(filename),
         )
 
@@ -1076,141 +1354,49 @@ class Specimen:
             ValueError: if the file lacks the column line (``SDec``) or the
                 units line (``ID``).
         """
-        numbered = [
-            (i, ln) for i, ln in enumerate(_read_lines(filename), start=1) if ln.strip()
-        ]
-        lines = [ln for _, ln in numbered]
-        if (
-            len(lines) < 3
-            or "SDec" not in lines[0]
-            or not lines[2].lstrip().upper().startswith("ID")
-        ):
-            raise ValueError(
-                f"{filename}: not an RS3 file (expected a column line with SDec, "
-                "the specimen line and a units line starting with ID)"
-            )
-        h = lines[1]
+        numbered, units_line = _rs3_split_lines(filename)
+        header = numbered[1][1]
+        data_rows = numbered[3:]
+        orientation, spin = _rs3_orientation(header, filename)
 
-        def num(a, b):
-            return _float(h[a:b].strip())
-
-        def txt(a, b):
-            return h[a:b].strip()
-
-        sdec, sinc = num(74, 80), num(80, 86)
-        if sdec is None or sinc is None:
-            warnings.warn(
-                f"{filename}: no core orientation (SDec, SInc), the specimen is "
-                "taken as unoriented",
-                stacklevel=2,
-            )
-        oriented = sdec is not None and sinc is not None
-        sdec, sinc = sdec or 0.0, sinc or 0.0
-        bdec, binc = num(86, 92), num(92, 98)
-        fdec, finc = num(98, 104), num(104, 110)
-        codes = [num(a, a + 3) for a in (110, 113, 116, 119)]
-        if all(c is None for c in codes):
-            warnings.warn(
-                f"{filename}: no orientation parameters P1-P4, assuming 12 0 12 0",
-                stacklevel=2,
-            )
-            codes = [12, 0, 12, 0]
-        p1, p2, p3, p4 = (int(c or 0) for c in codes)
-        azimuth, hade, spin, dipdir = _agico_orientation(
-            p1, p2, p3, p4, sdec, sinc, bdec, source=filename
-        )
-        if not oriented:
-            azimuth, hade = 0.0, 0.0
-        units = lines[2][3:14]
-        if demag is None:
-            if "mT" in units:
-                demag = "af"
-            elif "C" in units:
-                demag = "thermal"
-        steps, geo, tilt, skipped, fits = [], [], [], [], []
-        for i, r in numbered[3:]:
-            rid = r[0:2].strip()
-            if rid in ("C", "G"):
-                fits.append((i, r))
-            if rid in exclude:
-                continue
-            step = r[3:13].strip()
-            M = _float(r[13:27].strip())
-            dsp, isp = _float(r[27:33].strip()), _float(r[33:39].strip())
-            if M is None or dsp is None or isp is None:
-                skipped.append(i)
-                continue
-            if rid == "N":
-                label = "NRM"
-            elif rid in ("M", "A"):
-                label = f"M{step}"
-            else:
-                label = f"{rid}{step}"
-            steps.append(
-                DemagStep(
-                    label,
-                    _float(step, _level(label)),
-                    _spin(Vector3(M * _dir(dsp, isp)), spin),
-                    a95=_float(r[75:81].strip(), 0.0),
-                    k=_float(r[81:95].strip()),
-                    comment=r[115:].strip(),
-                )
-            )
-            pair = []
-            for a in (39, 51):
-                d, n = _float(r[a : a + 6]), _float(r[a + 6 : a + 12])
-                pair.append(None if None in (d, n) else _dir(d, n))
-            geo.append(pair[0])
-            tilt.append(pair[1])
+        step_rows = [row for row in data_rows if row[1][0:2].strip() not in exclude]
+        steps, geo, tilt, skipped = _read_rs3_steps(step_rows, spin)
         if skipped:
-            shown = ", ".join(map(str, skipped[:3])) + (
-                ", ..." if len(skipped) > 3 else ""
-            )
             warnings.warn(
                 f"{filename}: {len(skipped)} step rows without intensity or direction "
-                f"were skipped (lines {shown})",
+                f"were skipped (lines {_first_line_numbers(skipped)})",
                 stacklevel=2,
             )
         if demag is None:
-            # the rows of Remasoft files are all "M", whatever the treatment
-            ids = {r[0:2].strip() for _, r in numbered[3:]}
-            demag = (
-                "thermal"
-                if "T" in ids
-                else _demag_from_levels([st.level for st in steps])
-                or _demag_from_labels([s.label for s in steps])
-            )
+            demag = _rs3_demag(units_line[3:14], data_rows, steps)
         if demag == "thermal":
-            steps = [
-                replace(st, label="T" + st.label[1:])
-                if st.label.startswith("M") and st.label[1:2].isdigit()
-                else st
-                for st in steps
-            ]
-        bedding = Vector3(_UP)
-        if bdec is not None and binc is not None:
-            bedding = bedding_vector(dipdir, binc)
-        spec = cls(
-            name=txt(0, 10),
+            steps = [_as_thermal_step(step) for step in steps]
+
+        def number(start, end):
+            return _float(header[start:end].strip())
+
+        def text(start, end):
+            return header[start:end].strip()
+
+        specimen = cls(
+            name=text(0, 10),
             steps=steps,
             demag=demag,
-            azimuth=azimuth,
-            hade=hade,
-            bedding=bedding,
-            foldaxis=Lineation(fdec, finc) if None not in (fdec, finc) else None,
-            site=txt(10, 20),
-            latitude=num(20, 30),
-            longitude=num(30, 41),
-            height=num(41, 51),
-            rock=txt(51, 66),
-            age=txt(66, 71),
-            formation=txt(71, 74),
+            site=text(10, 20),
+            latitude=number(20, 30),
+            longitude=number(30, 41),
+            height=number(41, 51),
+            rock=text(51, 66),
+            age=text(66, 71),
+            formation=text(71, 74),
             filename=str(filename),
+            **orientation,
         )
-        _check_geometry(spec, geo, tilt, filename, stacklevel=3)
+        _check_geometry(specimen, geo, tilt, filename, stacklevel=3)
         if components:
-            spec._rs3_components(fits, filename)
-        return spec
+            fit_rows = [row for row in data_rows if row[1][0:2].strip() in ("C", "G")]
+            specimen._rs3_components(fit_rows, filename)
+        return specimen
 
     def _rs3_components(self, fits, source):
         """Refit the ``C`` and ``G`` rows of an RS3 file as components.
@@ -1220,68 +1406,59 @@ class Specimen:
         again by `pca` from the steps between the limits and a warning is issued
         when the printed values are not reproduced.
         """
-
-        def find(token):
-            if token.upper().startswith("NRM"):
-                level = 0.0
-            else:
-                m = re.search(r"\d+(?:\.\d+)?", token)
-                if m is None:
-                    return None
-                level = float(m.group())
-            hits = [k for k, s in enumerate(self.steps) if abs(s.level - level) < 1e-6]
-            return hits[0] if hits else None
-
-        for i, r in fits:
-            name = r[3:13].strip() or r[0:2].strip()
-            tail = r[95:].split()
-            ends = [find(tok) for tok in tail[:2]] if len(tail) >= 2 else [None]
+        for line_number, row in fits:
+            name = row[3:13].strip() or row[0:2].strip()
+            tail = row[95:].split()  # the two limits and the optional Note
+            ends = [self._step_index(token) for token in tail[:2]]
             if len(ends) < 2 or None in ends:
                 warnings.warn(
-                    f"{source}: line {i}: steps of the limits {tail[:2]} of "
+                    f"{source}: line {line_number}: steps of the limits {tail[:2]} of "
                     f"component {name!r} not found, skipped",
                     stacklevel=4,
                 )
                 continue
-            a, b = sorted(ends)
-            line = r[0:2].strip() == "C"
-            note = tail[2].upper() if len(tail) > 2 else ""
-            flags = note if note in ("O", "A", "OA", "AO") else ""  # Note column
-            if not line:
-                anchor = True
-            elif "A" in flags:  # anchored to the origin when O is set as well
-                anchor = True if "O" in flags else "last"
-            else:
-                anchor = False
+            first, last = sorted(ends)
+            note = tail[2] if len(tail) > 2 else ""
+            options = _rs3_fit_options(row[0:2].strip(), note)
             try:
-                comp = self.pca(
-                    slice(a, b + 1),
-                    kind="line" if line else "plane",
-                    anchor=anchor,
-                    origin=line and "O" in flags and not anchor,
-                    coords="specimen",
+                component = self.pca(
+                    slice(first, last + 1), coords="specimen", **options
                 )
             except ValueError as err:
                 warnings.warn(
-                    f"{source}: line {i}: component {name!r} skipped ({err})",
+                    f"{source}: line {line_number}: component {name!r} skipped ({err})",
                     stacklevel=4,
                 )
                 continue
-            dsp, isp = _float(r[27:33].strip()), _float(r[33:39].strip())
-            mad = _float(r[75:81].strip())
-            if dsp is not None and isp is not None and mad is not None:
-                ang = float(_angles([np.asarray(comp.vector)], [_dir(dsp, isp)])[0])
-                ang = min(ang, 180 - ang)  # the sense of the line is not compared
-                if ang > 1 or abs(comp.mad - mad) > 1:
-                    warnings.warn(
-                        f"{source}: line {i}: component {name!r} differs from its refit "
-                        f"({ang:.1f} deg, MAD {mad:.1f} printed, {comp.mad:.1f} fitted)",
-                        stacklevel=4,
-                    )
-            key, n = name, 2
-            while key in self.components:
-                key, n = f"{name}{n}", n + 1
-            self.components[key] = comp
+            mismatch = _rs3_refit_mismatch(row, component)
+            if mismatch:
+                warnings.warn(
+                    f"{source}: line {line_number}: component {name!r} differs from "
+                    f"its refit ({mismatch})",
+                    stacklevel=4,
+                )
+            self.components[self._unused_component_name(name)] = component
+
+    def _step_index(self, token):
+        """Position of the step with the level of a limit such as ``300°C``."""
+        if token.upper().startswith("NRM"):
+            level = 0.0
+        else:
+            match = re.search(r"\d+(?:\.\d+)?", token)
+            if match is None:
+                return None
+            level = float(match.group())
+        for index, step in enumerate(self.steps):
+            if abs(step.level - level) < 1e-6:
+                return index
+        return None
+
+    def _unused_component_name(self, name):
+        """`name`, or `name` with the first number that is still free."""
+        key, number = name, 2
+        while key in self.components:
+            key, number = f"{name}{number}", number + 1
+        return key
 
     @classmethod
     def from_squid(cls, filename, demag=None):
@@ -1527,6 +1704,39 @@ class Specimen:
 # ---------------------------------------------------------------------------
 
 
+def _lines_planes_start(L, P):
+    """Unit start vector of the iteration of `lines_planes_mean`."""
+    if len(L):
+        m = L.sum(axis=0)
+        return m / np.linalg.norm(m)
+
+    if len(P) < 2:
+        raise ValueError("At least two great circles are needed without lines")
+    # stacklevel 3 points at the caller of lines_planes_mean
+    warnings.warn(
+        "Great circles without direct observations give a biased mean when "
+        "the circles come from two populations of similar precision "
+        "(Schmidt, 1985); add direct observations of the sought component.",
+        UserWarning,
+        stacklevel=3,
+    )
+    m = np.linalg.eigh(P.T @ P)[1][:, 0]  # the pole of the girdle of poles
+    if m[2] < 0:
+        m = -m
+    return m / np.linalg.norm(m)
+
+
+def _lines_planes_alpha(n_effective, k, R, level):
+    """Semi-angle of the confidence cone, in degrees."""
+    if np.isinf(k):
+        return 0.0
+    if n_effective <= 1:
+        return 180.0
+    tail = (1 - level) ** (-1 / (n_effective - 1)) - 1
+    cos_alpha = 1 - (n_effective - 1) / (k * R) * tail
+    return float(acosd(np.clip(cos_alpha, -1, 1)))
+
+
 def lines_planes_mean(lines, poles, level=0.95, tol=1e-10, max_iter=1000):
     """Mean direction of directions combined with great circles.
 
@@ -1566,47 +1776,33 @@ def lines_planes_mean(lines, poles, level=0.95, tol=1e-10, max_iter=1000):
     """
     L = np.asarray(lines, dtype=float).reshape(-1, 3)
     P = np.asarray(poles, dtype=float).reshape(-1, 3)
-    L = L / np.linalg.norm(L, axis=1, keepdims=True) if len(L) else L
+    if len(L):
+        L = L / np.linalg.norm(L, axis=1, keepdims=True)
     P = P / np.linalg.norm(P, axis=1, keepdims=True)
     M, N = len(L), len(P)
     if M + N < 2:
         raise ValueError("At least two directions or great circles are needed")
-    if M:
-        m = L.sum(axis=0)
-    else:
-        if N < 2:
-            raise ValueError("At least two great circles are needed without lines")
-        warnings.warn(
-            "Great circles without direct observations give a biased mean when "
-            "the circles come from two populations of similar precision "
-            "(Schmidt, 1985); add direct observations of the sought component.",
-            UserWarning,
-            stacklevel=2,
-        )
-        m = np.linalg.eigh(P.T @ P)[1][:, 0]
-        m = m if m[2] >= 0 else -m
-    m = m / np.linalg.norm(m)
+
+    m = _lines_planes_start(L, P)
+    # McFadden & McElhinny (1988): move each circle to its point nearest the mean
     for _ in range(max_iter):
         G = m - (P @ m)[:, None] * P
         G /= np.linalg.norm(G, axis=1, keepdims=True)
         s = L.sum(axis=0) + G.sum(axis=0)
         m_new = s / np.linalg.norm(s)
-        done = np.linalg.norm(m_new - m) < tol
+        has_converged = np.linalg.norm(m_new - m) < tol
         m = m_new
-        if done:
+        if has_converged:
             break
+
     R = float(np.linalg.norm(s))
-    k = (2 * M + N - 2) / (2 * (M + N - R)) if M + N - R > 0 else np.inf
-    Np = M + N / 2
-    if Np > 1 and np.isfinite(k):
-        cos_a = 1 - (Np - 1) / (k * R) * ((1 - level) ** (-1 / (Np - 1)) - 1)
-        alpha = float(acosd(np.clip(cos_a, -1, 1)))
-    else:
-        alpha = 0.0 if np.isinf(k) else 180.0
+    k = np.inf
+    if M + N - R > 0:
+        k = (2 * M + N - 2) / (2 * (M + N - R))
     return {
         "mu": Vector3(m),
         "k": float(k),
-        "alpha": alpha,
+        "alpha": _lines_planes_alpha(M + N / 2, k, R, level),
         "R": R,
         "n_lines": M,
         "n_planes": N,
@@ -1668,6 +1864,34 @@ def kirschvink_mean(lines, poles, method=1):
     }
 
 
+def _bailey_halls_direction(eigenvalues, E, r, *, has_lines):
+    """The direction maximizing the likelihood and its Lagrange multiplier.
+
+    `eigenvalues` and `E` decompose the pole matrix, `r` is the resultant of
+    the lines.
+    """
+    from scipy import optimize
+
+    b = E.T @ r
+    smallest = eigenvalues[0]
+    is_degenerate = not has_lines or abs(b[0]) < 1e-12 * max(np.linalg.norm(r), 1.0)
+    if is_degenerate:
+        # circles only (or r orthogonal to the minimum eigenvector)
+        t = E[:, 0]
+        if has_lines and not t @ r >= 0:
+            t = -t
+        return t, smallest
+
+    def secular(w):
+        return np.sum(b**2 / (eigenvalues - w) ** 2) - 1.0
+
+    highest = smallest - 1e-12 * max(1.0, abs(smallest))
+    lowest = smallest - np.linalg.norm(r) - 1.0
+    omega = optimize.brentq(secular, lowest, highest, xtol=1e-14)
+    t = E @ (b / (eigenvalues - omega))
+    return t / np.linalg.norm(t), omega
+
+
 def bailey_halls_mean(lines, poles, level=0.95):
     """Maximum likelihood mean of directions and great circles with an ellipse.
 
@@ -1702,7 +1926,7 @@ def bailey_halls_mean(lines, poles, level=0.95):
             circle and direct observational data. Journal of Geophysics 54,
             174-182.
     """
-    from scipy import optimize, stats
+    from scipy import stats
 
     L, P = _unit_rows(lines), _unit_rows(poles)
     M, N = len(L), len(P)
@@ -1710,38 +1934,29 @@ def bailey_halls_mean(lines, poles, level=0.95):
         raise ValueError("At least one great circle is needed")
     if M + N < 2:
         raise ValueError("At least two directions or great circles are needed")
+
     H = P.T @ P
-    lam, E = np.linalg.eigh(H)
+    eigenvalues, E = np.linalg.eigh(H)
     r = L.sum(axis=0)
-    b = E.T @ r
-    if M == 0 or abs(b[0]) < 1e-12 * max(np.linalg.norm(r), 1.0):
-        # circles only (or r orthogonal to the minimum eigenvector)
-        t, omega = E[:, 0], lam[0]
-        if M:
-            t = t if t @ r >= 0 else -t
-    else:
-        f = lambda w: np.sum(b**2 / (lam - w) ** 2) - 1.0
-        hi = lam[0] - 1e-12 * max(1.0, abs(lam[0]))
-        lo = lam[0] - np.linalg.norm(r) - 1.0
-        omega = optimize.brentq(f, lo, hi, xtol=1e-14)
-        t = E @ (b / (lam - omega))
-        t /= np.linalg.norm(t)
+    t, omega = _bailey_halls_direction(eigenvalues, E, r, has_lines=M > 0)
     t = _orient(t, L)
     S = 2 * M - r @ t + omega
     df = 2 * M + N - 2
     k = df / S if S > 0 else np.inf
-    # tangent plane at t
-    a = np.cross(t, E[:, 2] if abs(t @ E[:, 2]) < 0.9 else E[:, 1])
+
+    # the confidence ellipse lies in the tangent plane at t
+    helper_axis = E[:, 2] if abs(t @ E[:, 2]) < 0.9 else E[:, 1]
+    a = np.cross(t, helper_axis)
     a /= np.linalg.norm(a)
     B = np.column_stack([a, np.cross(t, a)])
-    A = B.T @ (H - omega * np.eye(3)) @ B
-    mu_, W = np.linalg.eigh(A)
-    Fq = stats.f.ppf(level, 2, df)
-    C2 = S * Fq / (M + N / 2 - 1)
-    semi = np.degrees(np.sqrt(C2 / np.maximum(mu_, 1e-300)))
+    curvature, W = np.linalg.eigh(B.T @ (H - omega * np.eye(3)) @ B)
+    f_quantile = stats.f.ppf(level, 2, df)
+    C2 = S * f_quantile / (M + N / 2 - 1)
+    semi = np.degrees(np.sqrt(C2 / np.maximum(curvature, 1e-300)))
     order = np.argsort(semi)[::-1]
     semi_axes = tuple(float(semi[i]) for i in order)
     axes = tuple(Vector3(B @ W[:, i]) for i in order)
+
     return {
         "mu": Vector3(t),
         "k": float(k),
@@ -1809,6 +2024,21 @@ def _rodrigues(axes, angles):
     return np.eye(3) + s * K + c * (K @ K)
 
 
+def _fold_correlation(directions, fold):
+    """McFadden's xi: correlation of the scatter with the effect of folding."""
+    mean = directions.sum(axis=0)
+    mean /= np.linalg.norm(mean)
+    folded_mean = np.einsum("nij,j->ni", fold, mean)
+
+    # tangential parts at the mean
+    deviation = directions - (directions @ mean)[:, None] * mean
+    shift = folded_mean - (folded_mean @ mean)[:, None] * mean
+    lengths = np.linalg.norm(deviation, axis=1) * np.linalg.norm(shift, axis=1)
+    is_defined = lengths > 0
+    dots = np.einsum("ni,ni->n", deviation, shift)
+    return np.sum(dots[is_defined] / lengths[is_defined])
+
+
 def mcfadden_fold_test(directions, beddings, fracs=None, level=0.95, small=5.0):
     """Correlation fold test of McFadden (1990) for complex folding.
 
@@ -1864,16 +2094,17 @@ def mcfadden_fold_test(directions, beddings, fracs=None, level=0.95, small=5.0):
     if len(G) != len(B):
         raise ValueError("directions and beddings need the same length")
     up = np.asarray(_UP)
-    axes = np.cross(B, up)
+    axes = np.cross(B, up)  # strike of each bed
     norm = np.linalg.norm(axes, axis=1)
-    flat = norm < 1e-9
-    if flat.any():
+    is_flat = norm < 1e-9
+    if is_flat.any():
         warnings.warn(
-            f"{int(flat.sum())} beds with zero dip have no strike and are dropped",
+            f"{int(is_flat.sum())} beds with zero dip have no strike and are dropped",
             UserWarning,
             stacklevel=2,
         )
-        G, B, axes, norm = G[~flat], B[~flat], axes[~flat], norm[~flat]
+        G, B = G[~is_flat], B[~is_flat]
+        axes, norm = axes[~is_flat], norm[~is_flat]
     N = len(G)
     if N < 3:
         raise ValueError("The correlation fold test needs at least three sites")
@@ -1883,22 +2114,20 @@ def mcfadden_fold_test(directions, beddings, fracs=None, level=0.95, small=5.0):
         )
     axes = axes / norm[:, None]
     dip = np.arccos(np.clip(B @ up, -1, 1))
-    fracs = np.arange(0, 101.0) if fracs is None else np.asarray(fracs, dtype=float)
+    if fracs is None:
+        fracs = np.arange(0, 101.0)
+    else:
+        fracs = np.asarray(fracs, dtype=float)
+
+    # rotation that folds a direction a little further about each strike
     fold = _rodrigues(axes, -np.radians(small) * np.ones(N))
     xi = np.empty(len(fracs))
-    for j, f in enumerate(fracs):
-        P = np.einsum("nij,nj->ni", _rodrigues(axes, f / 100 * dip), G)
-        mu = P.sum(axis=0)
-        mu /= np.linalg.norm(mu)
-        tau = np.einsum("nij,j->ni", fold, mu)
-        dev = P - (P @ mu)[:, None] * mu
-        shift = tau - (tau @ mu)[:, None] * mu
-        den = np.linalg.norm(dev, axis=1) * np.linalg.norm(shift, axis=1)
-        ok = den > 0
-        xi[j] = np.sum(np.einsum("ni,ni->n", dev, shift)[ok] / den[ok])
+    for j, frac in enumerate(fracs):
+        untilted = np.einsum("nij,nj->ni", _rodrigues(axes, frac / 100 * dip), G)
+        xi[j] = _fold_correlation(untilted, fold)
 
-    def at(f):
-        hit = np.flatnonzero(np.isclose(fracs, f))
+    def xi_at(frac):
+        hit = np.flatnonzero(np.isclose(fracs, frac))
         return float(xi[hit[0]]) if len(hit) else None
 
     return {
@@ -1906,8 +2135,8 @@ def mcfadden_fold_test(directions, beddings, fracs=None, level=0.95, small=5.0):
         "xi": xi,
         "p_values": 1 - _xi_cdf(np.abs(xi), N),
         "critical": _xi_critical(N, level),
-        "geo": at(0.0),
-        "tilt": at(100.0),
+        "geo": xi_at(0.0),
+        "tilt": xi_at(100.0),
         "best": float(fracs[np.argmin(np.abs(xi))]),
         "n": N,
         "level": level,

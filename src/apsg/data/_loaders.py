@@ -135,14 +135,17 @@ def count(kind, data):
 
 # -- files -------------------------------------------------------------------
 def load_faults(**kw):
+    """The bundled faults as a ``FaultSet``."""
     return FaultSet.from_csv(file("faults.csv"), name=kw.pop("name", "faults"), **kw)
 
 
 def load_structures(**kw):
+    """The bundled structures table, one measurement per row."""
     return pd.read_csv(file("structures.csv"), **kw)
 
 
 def load_structures_wide(**kw):
+    """The bundled structures table in wide layout."""
     kw.setdefault("dtype_backend", "numpy_nullable")
     return pd.read_csv(file("structures_wide.csv"), **kw)
 
@@ -153,6 +156,7 @@ def _pmdata_names():
 
 
 def load_pmdata_sites(**kw):
+    """The site table of the ``pmdata`` archive, indexed by site."""
     with zipfile.ZipFile(file("pmdata.zip")) as z, z.open("sites.csv") as f:
         return pd.read_csv(f, index_col="site", **kw)
 

@@ -259,6 +259,35 @@ class StereoNetContourArtist(StereoNetArtist):
         }
 
 
+def _default_vector_method(sets):
+    """``watson`` for axial vector sets, else ``fisher``."""
+    all_axial = all(
+        issubclass(getattr(item, "__feature_class__", object), Axial3) for item in sets
+    )
+    return "watson" if all_axial else "fisher"
+
+
+def _check_method_matches_data(method, sets, *, all_tensors, all_pairs):
+    """Raise TypeError when the confidence `method` does not suit the data."""
+    tensor_methods = ("jelinek", "bootstrap_tensor")
+    problem = None
+    if all_tensors and method not in tensor_methods:
+        problem = (
+            f"method {method!r} is not valid for EllipsoidSet and Stress3Set "
+            "(use method 'jelinek' or 'bootstrap_tensor')"
+        )
+    elif not all_tensors and method in tensor_methods:
+        problem = f"method {method!r} requires EllipsoidSet or Stress3Set"
+    elif method == "bootstrap_tensor" and any(
+        isinstance(item, Stress3Set) for item in sets
+    ):
+        problem = "method 'bootstrap_tensor' requires EllipsoidSet"
+    elif all_pairs != (method == "lisle"):
+        problem = "method 'lisle' is the method for PairSet and FaultSet"
+    if problem:
+        raise TypeError(f"Not valid arguments for Stereonet confidence: {problem}")
+
+
 class StereoNetArtistFactory:
     @staticmethod
     def _create(
@@ -377,8 +406,7 @@ class StereoNetArtistFactory:
         (method "jelinek") from EllipsoidSet/Stress3Set data or (method "lisle")
         from PairSet data.
         """
-        tensor_sets = (EllipsoidSet, Stress3Set)
-        is_tensor = [isinstance(arg, tensor_sets) for arg in args]
+        is_tensor = [isinstance(arg, (EllipsoidSet, Stress3Set)) for arg in args]
         is_pair = [isinstance(arg, PairSet) for arg in args]
         is_region = [isinstance(arg, ConfidenceRegion) for arg in args]
         for kind, flags in (
@@ -391,9 +419,10 @@ class StereoNetArtistFactory:
                     "Not valid arguments for Stereonet confidence: "
                     f"{kind} sets cannot be combined with other sets"
                 )
-        tensors = bool(args) and all(is_tensor)
-        pairs = bool(args) and all(is_pair)
-        regions = bool(args) and all(is_region)
+        all_tensors = bool(args) and all(is_tensor)
+        all_pairs = bool(args) and all(is_pair)
+        all_regions = bool(args) and all(is_region)
+
         artist = StereoNetArtistFactory._create(
             "create_confidence",
             (Vector3Set, EllipsoidSet, Stress3Set, PairSet, ConfidenceRegion),
@@ -403,56 +432,33 @@ class StereoNetArtistFactory:
             *args,
             **kwargs,
         )
-        method = artist.kwargs["method"]
-        if method is None:
-            axial = all(
-                issubclass(getattr(arg, "__feature_class__", object), Axial3)
-                for arg in args
-            )
-            if regions:
-                method = "region"
-            elif tensors:
-                method = "jelinek"
-            elif pairs:
-                method = "lisle"
+
+        if artist.kwargs["method"] is None:
+            if all_regions:
+                artist.kwargs["method"] = "region"
+            elif all_tensors:
+                artist.kwargs["method"] = "jelinek"
+            elif all_pairs:
+                artist.kwargs["method"] = "lisle"
             else:
-                method = "watson" if axial else "fisher"
-            artist.kwargs["method"] = method
+                artist.kwargs["method"] = _default_vector_method(args)
+
+        method = artist.kwargs["method"]
         if method not in CONFIDENCE_METHODS:
             raise ValueError(
                 f"Unknown confidence method {method!r}, "
                 f"expected one of {CONFIDENCE_METHODS}"
             )
-        if regions != (method == "region"):
+        if all_regions != (method == "region"):
             raise TypeError(
                 "Not valid arguments for Stereonet confidence: "
                 "method 'region' is the method for ConfidenceRegion objects"
             )
         if artist.kwargs["which"] not in (None, 0, 1, 2):
             raise ValueError("which must be None, 0, 1 or 2")
-        if tensors and method not in ("jelinek", "bootstrap_tensor"):
-            raise TypeError(
-                "Not valid arguments for Stereonet confidence: "
-                f"method {method!r} is not valid for EllipsoidSet and Stress3Set "
-                "(use method 'jelinek' or 'bootstrap_tensor')"
-            )
-        if not tensors and method in ("jelinek", "bootstrap_tensor"):
-            raise TypeError(
-                "Not valid arguments for Stereonet confidence: "
-                f"method {method!r} requires EllipsoidSet or Stress3Set"
-            )
-        if method == "bootstrap_tensor" and any(
-            isinstance(arg, Stress3Set) for arg in args
-        ):
-            raise TypeError(
-                "Not valid arguments for Stereonet confidence: "
-                "method 'bootstrap_tensor' requires EllipsoidSet"
-            )
-        if pairs != (method == "lisle"):
-            raise TypeError(
-                "Not valid arguments for Stereonet confidence: "
-                "method 'lisle' is the method for PairSet and FaultSet"
-            )
+        _check_method_matches_data(
+            method, args, all_tensors=all_tensors, all_pairs=all_pairs
+        )
         return artist
 
     @staticmethod

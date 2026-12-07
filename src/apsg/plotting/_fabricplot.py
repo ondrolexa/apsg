@@ -86,6 +86,7 @@ class FabricPlot:
         return cls.from_json(data)
 
     def init_figure(self):
+        """Create the figure of the plot."""
         self.fig = plt.figure(
             figsize=self._kwargs["figsize"],
             dpi=apsg_conf.dpi,
@@ -263,108 +264,77 @@ class VollmerPlot(FabricPlot):
         self.ax.set_aspect("equal")
         self.ax.set_autoscale_on(False)
 
-        triangle = np.c_[self.A, self.B, self.C, self.A]
-        n = self._kwargs["n_ticks"]
-        tick_size = self._kwargs["tick_size"]
         margin = self._kwargs["margin"]
-
         self.ax.set_axis_off()
         self.ax.set_xlim(self.A[0] - margin, self.B[0] + margin)
         self.ax.set_ylim(self.C[1] - margin, self.A[1] + margin)
 
-        # projection triangle
-        bg = Polygon(
+        self._draw_triangle()
+        self._draw_corner_labels()
+        if self._kwargs["grid"]:
+            self._draw_triangle_grid()
+        if self._kwargs["ticks"]:
+            self._draw_triangle_ticks()
+
+    def _draw_triangle(self):
+        """Background and border of the projection triangle."""
+        background = Polygon(
             [self.A, self.B, self.C],
             color=self._kwargs["background_color"],
             edgecolor=None,
         )
-        self.ax.add_patch(bg)
+        self.ax.add_patch(background)
+        outline = np.c_[self.A, self.B, self.C, self.A]
         self.ax.plot(
-            triangle[0],
-            triangle[1],
+            outline[0],
+            outline[1],
             color=self._kwargs["border_color"],
             lw=self._kwargs["border_lw"],
         )
-        label_fontsize = self._kwargs["label_fontsize"]
-        self.ax.text(
-            self.A[0] - 0.02,
-            self.A[1],
-            "P",
-            ha="right",
-            va="bottom",
-            fontsize=label_fontsize,
-        )
-        self.ax.text(
-            self.B[0] + 0.02,
-            self.B[1],
-            "G",
-            ha="left",
-            va="bottom",
-            fontsize=label_fontsize,
-        )
-        self.ax.text(
-            self.C[0],
-            self.C[1] - 0.02,
-            "R",
-            ha="center",
-            va="top",
-            fontsize=label_fontsize,
-        )
 
-        if self._kwargs["grid"]:
-            for ln in np.arange(0.1, 1, 0.1):
-                self._triplot(
-                    [ln, ln],
-                    [0, 1 - ln],
-                    [1 - ln, 0],
-                    color=self._kwargs["grid_color"],
-                    ls=self._kwargs["grid_style"],
-                    lw=1,
-                )
-                self._triplot(
-                    [0, 1 - ln],
-                    [ln, ln],
-                    [1 - ln, 0],
-                    color=self._kwargs["grid_color"],
-                    ls=self._kwargs["grid_style"],
-                    lw=1,
-                )
-                self._triplot(
-                    [0, 1 - ln],
-                    [1 - ln, 0],
-                    [ln, ln],
-                    color=self._kwargs["grid_color"],
-                    ls=self._kwargs["grid_style"],
-                    lw=1,
-                )
+    def _draw_corner_labels(self):
+        """Label the point, girdle and random corners."""
+        fontsize = self._kwargs["label_fontsize"]
+        for x, y, label, ha, va in (
+            (self.A[0] - 0.02, self.A[1], "P", "right", "bottom"),
+            (self.B[0] + 0.02, self.B[1], "G", "left", "bottom"),
+            (self.C[0], self.C[1] - 0.02, "R", "center", "top"),
+        ):
+            self.ax.text(x, y, label, ha=ha, va=va, fontsize=fontsize)
 
-        # ticks
-        if self._kwargs["ticks"]:
-            tick_color = self._kwargs["tick_color"]
-            tick_lw = self._kwargs["tick_lw"]
-            r = np.linspace(0, 1, n + 1)
-            tick = tick_size * (self.B - self.C) / n
-            x = self.A[0] * (1 - r) + self.B[0] * r
-            x = np.vstack((x, x + tick[0]))
-            y = self.A[1] * (1 - r) + self.B[1] * r
-            y = np.vstack((y, y + tick[1]))
-            self.ax.plot(x, y, color=tick_color, lw=tick_lw)
-            tick = tick_size * (self.C - self.A) / n
-            x = self.B[0] * (1 - r) + self.C[0] * r
-            x = np.vstack((x, x + tick[0]))
-            y = self.B[1] * (1 - r) + self.C[1] * r
-            y = np.vstack((y, y + tick[1]))
-            self.ax.plot(x, y, color=tick_color, lw=tick_lw)
-            tick = tick_size * (self.A - self.B) / n
-            x = self.A[0] * (1 - r) + self.C[0] * r
-            x = np.vstack((x, x + tick[0]))
-            y = self.A[1] * (1 - r) + self.C[1] * r
-            y = np.vstack((y, y + tick[1]))
-            self.ax.plot(x, y, color=tick_color, lw=tick_lw)
+    def _draw_triangle_grid(self):
+        """Lines of constant P, G and R every 0.1."""
+        style = {
+            "color": self._kwargs["grid_color"],
+            "ls": self._kwargs["grid_style"],
+            "lw": 1,
+        }
+        for value in np.arange(0.1, 1, 0.1):
+            rest = 1 - value
+            self._triplot([value, value], [0, rest], [rest, 0], **style)
+            self._triplot([0, rest], [value, value], [rest, 0], **style)
+            self._triplot([0, rest], [rest, 0], [value, value], **style)
 
-    ########################################
-    # PLOTTING ROUTINES                    #
-    ########################################
+    def _draw_triangle_ticks(self):
+        """Tick marks along the three sides."""
+        n = self._kwargs["n_ticks"]
+        tick_size = self._kwargs["tick_size"]
+        r = np.linspace(0, 1, n + 1)
+        # (side start, side end, direction in which the ticks point)
+        for start, end, direction in (
+            (self.A, self.B, self.B - self.C),
+            (self.B, self.C, self.C - self.A),
+            (self.A, self.C, self.A - self.B),
+        ):
+            tick = tick_size * direction / n
+            x = start[0] * (1 - r) + end[0] * r
+            y = start[1] * (1 - r) + end[1] * r
+            self.ax.plot(
+                np.vstack((x, x + tick[0])),
+                np.vstack((y, y + tick[1])),
+                color=self._kwargs["tick_color"],
+                lw=self._kwargs["tick_lw"],
+            )
 
     def _triplot(self, a, b, c, **kwargs):
         a = np.atleast_1d(a)
@@ -663,6 +633,7 @@ class HsuPlot(FabricPlot):
 
 
 def fabricartist_from_json(obj_json):
+    """Rebuild a fabric plot artist from its JSON dict."""
     args = tuple([feature_from_json(arg_json) for arg_json in obj_json["args"]])
     return getattr(FabricPlotArtistFactory, obj_json["factory"])(
         *args, **obj_json["kwargs"]

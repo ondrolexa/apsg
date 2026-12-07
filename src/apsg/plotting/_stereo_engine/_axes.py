@@ -885,6 +885,19 @@ class StereonetAxes(Axes):
                 artist.remove()
         self._azimuth_tick_artists = []
 
+    def _add_tick_line(self, start, end, color):
+        """A line in axes coordinates, tracked with the azimuth ticks."""
+        line = Line2D(
+            [start[0], end[0]],
+            [start[1], end[1]],
+            transform=self.transAxes,
+            color=color,
+            linewidth=1,
+            clip_on=False,
+        )
+        self.add_line(line)
+        self._azimuth_tick_artists.append(line)
+
     def set_azimuth_ticks(
         self, angles, labels=None, frac=1.06, tick_frac=1.02, **kwargs
     ):
@@ -933,50 +946,27 @@ class StereonetAxes(Axes):
             rim_x, rim_y = core_transform.transform((glon, glat))
             dx, dy = rim_x - 0.5, rim_y - 0.5
 
-            tick_line = Line2D(
-                [0.5 + dx, 0.5 + tick_frac * dx],
-                [0.5 + dy, 0.5 + tick_frac * dy],
-                transform=self.transAxes,
-                color=line_color,
-                linewidth=1,
-                clip_on=False,
+            self._add_tick_line(
+                (0.5 + dx, 0.5 + dy),
+                (0.5 + tick_frac * dx, 0.5 + tick_frac * dy),
+                line_color,
             )
-            self.add_line(tick_line)
-            self._azimuth_tick_artists.append(tick_line)
-
-            x = 0.5 + frac * dx
-            y = 0.5 + frac * dy
             text_artist = self.text(
-                x, y, label, transform=self.transAxes, **text_kwargs
+                0.5 + frac * dx,
+                0.5 + frac * dy,
+                label,
+                transform=self.transAxes,
+                **text_kwargs,
             )
             self._azimuth_tick_artists.append(text_artist)
 
-        # A small "+" marking the fixed physical vertical direction
-        # (NED (0, 0, 1)), exactly like the compass ticks above mark the
-        # fixed horizontal reference directions -- i.e. it moves under
-        # rotation, computed through the same
-        # rotation-aware core_transform (see ``vertical_axes_fraction``).
-        # This reduces to the exact center (0.5, 0.5) when rotation is the
-        # identity. Tracked in ``_azimuth_tick_artists`` and rebuilt here so
-        # it stays styled and managed exactly like the compass ticks
-        # (cleared by ``_clear_azimuth_ticks``, rebuilt by
-        # ``_refresh_azimuth_ticks``).
+        # A small "+" marks the vertical direction (NED (0, 0, 1)). It moves
+        # under rotation like the compass ticks and is managed with them
+        # (cleared and rebuilt together).
         cx, cy = self.vertical_axes_fraction()
         cross_len = (tick_frac - 1.0) * 0.5
-        for (x0, y0), (x1, y1) in (
-            ((cx - cross_len, cy), (cx + cross_len, cy)),
-            ((cx, cy - cross_len), (cx, cy + cross_len)),
-        ):
-            cross_line = Line2D(
-                [x0, x1],
-                [y0, y1],
-                transform=self.transAxes,
-                color=line_color,
-                linewidth=1,
-                clip_on=False,
-            )
-            self.add_line(cross_line)
-            self._azimuth_tick_artists.append(cross_line)
+        self._add_tick_line((cx - cross_len, cy), (cx + cross_len, cy), line_color)
+        self._add_tick_line((cx, cy - cross_len), (cx, cy + cross_len), line_color)
 
     def _refresh_azimuth_ticks(self):
         if hasattr(self, "_azimuth_ticks_kwargs"):
@@ -1118,6 +1108,42 @@ class StereonetAxes(Axes):
         handle.set_clip_path(self.patch)
         return handle
 
+    def _resample_stereogrid(self, grid):
+        """Project the counting grid and interpolate it to a regular one."""
+        # The counting grid spans the *whole* sphere, so it needs the same
+        # axial hemisphere handling as point()/project(fold=True) -- see
+        # _fold_axial_to_data -- rather than _data_axes_fraction's
+        # full-negation rule (correct only for
+        # genuinely directional data): that would fold each grid point to
+        # this axes' hemisphere and then negate it right back via
+        # _vec_to_data, leaving every point at its "lower" position
+        # regardless of hemisphere. Left unfolded at all, about half the
+        # grid projects outside the unit disk (r up to sqrt(2) at the
+        # antipode) into a self-overlapping fringe that Delaunay-
+        # triangulates against the in-disk points and produces spurious
+        # holes near the extrema.
+        glon, glat = self._fold_axial_to_data(grid.grid)
+        X, Y = self._graticule_to_axes_fraction(glon, glat)
+        values = grid.values
+        # A handful of counting-grid points can land close enough to the
+        # projection's own antipodal singularity to be masked to NaN (see
+        # transform_non_affine) --
+        # interpolation can't handle NaN input, so drop them here rather
+        # than let a rare, individually-insignificant point crash the
+        # whole contour.
+        finite = np.isfinite(X) & np.isfinite(Y)
+        if not finite.all():
+            X, Y, values = X[finite], Y[finite], values[finite]
+            glon, glat = glon[finite], glat[finite]
+
+        Xa, Ya, Va = _extend_antipodal(
+            glon, glat, values, self._graticule_to_axes_fraction
+        )
+        X = np.concatenate([X, Xa])
+        Y = np.concatenate([Y, Ya])
+        values = np.concatenate([values, Va])
+        return _resample_to_grid(X, Y, values)
+
     def contour(
         self,
         features=None,
@@ -1201,41 +1227,7 @@ class StereonetAxes(Axes):
                     trimzero=trimzero,
                 )
             self.stereogrids.append(grid)
-
-            # The counting grid spans the *whole* sphere, so it needs the same
-            # axial hemisphere handling as point()/project(fold=True) -- see
-            # _fold_axial_to_data -- rather than _data_axes_fraction's
-            # full-negation rule (correct only for
-            # genuinely directional data): that would fold each grid point to
-            # this axes' hemisphere and then negate it right back via
-            # _vec_to_data, leaving every point at its "lower" position
-            # regardless of hemisphere. Left unfolded at all, about half the
-            # grid projects outside the unit disk (r up to sqrt(2) at the
-            # antipode) into a self-overlapping fringe that Delaunay-
-            # triangulates against the in-disk points and produces spurious
-            # holes near the extrema.
-            glon, glat = self._fold_axial_to_data(grid.grid)
-            X, Y = self._graticule_to_axes_fraction(glon, glat)
-            values = grid.values
-            # A handful of counting-grid points can land close enough to the
-            # projection's own antipodal singularity to be masked to NaN (see
-            # transform_non_affine) --
-            # interpolation can't handle NaN input, so drop them here rather
-            # than let a rare, individually-insignificant point crash the
-            # whole contour.
-            finite = np.isfinite(X) & np.isfinite(Y)
-            if not finite.all():
-                X, Y, values = X[finite], Y[finite], values[finite]
-                glon, glat = glon[finite], glat[finite]
-
-            Xa, Ya, Va = _extend_antipodal(
-                glon, glat, values, self._graticule_to_axes_fraction
-            )
-            X = np.concatenate([X, Xa])
-            Y = np.concatenate([Y, Ya])
-            values = np.concatenate([values, Va])
-
-            Xg, Yg, Vg = _resample_to_grid(X, Y, values)
+            Xg, Yg, Vg = self._resample_stereogrid(grid)
         else:
             # Reuse an already-resampled grid (e.g. the filled contour's own
             # result, handed in by StereoNet._contour for its line overlay)

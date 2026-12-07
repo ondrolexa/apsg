@@ -283,6 +283,7 @@ class StereoNet:
         return cls.from_json(data)
 
     def init_figure(self):
+        """Create the figure of the plot."""
         self.fig = plt.figure(
             figsize=self._kwargs["figsize"],
             dpi=apsg_conf.dpi,
@@ -1269,6 +1270,7 @@ class StereoNet:
 
 
 def stereonetartist_from_json(obj_json):
+    """Rebuild a stereonet artist from its JSON dict."""
     if obj_json["factory"] == "create_contour":
         # a contour artist's args[0] is a StereoGrid's own to_json shape
         # (no "datatype" key), not a feature -- see StereoNetContourArtist.to_json
