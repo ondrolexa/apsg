@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Note: apsg's version numbers do not strictly follow [Semantic Versioning](https://semver.org/) --
 a patch-level release can include breaking changes, marked below as **BREAKING**.
 
+## [Unreleased]
+
+### Added
+
+- `FaultSet.stress_inversion(method="angelier")` searches the principal axes and stress ratio for the least misfit between observed slip and predicted shear direction (Angelier 1984). Unlike the default `"michael"`, it does not assume equal shear stress on all faults.
+
+### Changed
+
+- **BREAKING:** `FaultSet.stress_inversion()` raises `ValueError` when the faults cannot determine a stress tensor (it returned a meaningless one), and warns when they constrain it poorly. Bootstrap resamples without enough different faults are drawn again.
+- **BREAKING:** `Stress3.slip_tendency()` returns `nan` when the effective normal stress on the plane is tensile or zero (it returned the ratio with its absolute value).
+
 ## [2.1.0] - 2026-11-22
 
 apsg 2.1 is a big step for orientation statistics. Fit, sample and compare more than a dozen

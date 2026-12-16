@@ -1106,21 +1106,27 @@ class Stress3(Tensor3):
         to normal stress acting on the plane.
 
         Note: Providing fluid pressure effective normal stress is calculated.
+        Slip tendency is defined for planes in compression only. When the
+        effective normal stress is tensile or zero, the plane is not held by
+        friction and ``nan`` is returned (see `dilation_tendency`).
 
         Keyword Args:
             fp (float): fluid pressure. Default 0
             log (bool): when True, returns logarithm of slip tendency
 
         Returns:
-            float: slip tendency calculated as the ratio of shear stress to normal stress.
+            float: slip tendency calculated as the ratio of shear stress to normal
+                stress, ``nan`` when the effective normal stress is not compressive.
         """
 
         Se = self.effective(fp)
         sn, tau = Se.stress_comp(n)
-        if log:
-            return np.log(abs(tau) / abs(sn))
-        else:
-            return abs(tau) / abs(sn)
+        # compression positive, independent of stress_convention
+        compression = -float(np.dot(n.normalized(), Se.cauchy(n)))
+        if compression <= 0 or np.isclose(compression, 0):
+            return float("nan")
+        ratio = abs(tau) / abs(sn)
+        return np.log(ratio) if log else ratio
 
     def dilation_tendency(self, n, fp=0):
         """

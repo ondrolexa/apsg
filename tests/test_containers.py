@@ -10,9 +10,11 @@ from apsg import (
     dir2set,
     ellipsoidset,
     faultset,
+    fol,
     folset,
     linset,
     pairset,
+    stress,
     stress2set,
     stressset,
     vec2set,
@@ -1373,6 +1375,8 @@ class TestFaultSet:
         assert abs(E.stress_ratio - S.stress_ratio) < 0.1
         assert np.mean(faults.angular_misfit(E)) < 10
 
+    # a near conjugate set, rightly reported as poorly constrained
+    @pytest.mark.filterwarnings("ignore:The fault orientations constrain")
     @pytest.mark.parametrize("convention", ["geological", "mechanical"])
     def test_stress_inversion_andersonian_normal_faults(self, convention):
         faults = FaultSet(
@@ -1415,6 +1419,55 @@ class TestFaultSet:
 
         assert isinstance(stress_set, Stress3Set)
         assert len(stress_set) == 5
+
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize("convention", ["geological", "mechanical"])
+    def test_stress_inversion_angelier_recovers_exactly(self, seed, convention):
+        with apsg_conf_context(stress_convention=convention):
+            S = stress([[6, 1, 0.5], [1, 3, -0.8], [0.5, -0.8, 1]])
+            faults = self._synthetic_faults(S, seed=seed, n=12)
+            E = faults.stress_inversion(method="angelier")
+            for a, b in zip((S.V1, S.V2, S.V3), (E.V1, E.V2, E.V3)):
+                assert abs(a.dot(b)) == pytest.approx(1, abs=1e-6)
+            assert E.stress_ratio == pytest.approx(S.stress_ratio, abs=1e-4)
+            assert E.sigma1 - E.sigma3 == pytest.approx(1 if E.sigma1 > 0 else -1)
+            assert np.allclose(faults.angular_misfit(E), 0, atol=1e-3)
+
+    def test_stress_inversion_unknown_method(self):
+        faults = self._synthetic_faults(stress([[3, 0, 0], [0, 2, 0], [0, 0, 1]]))
+        with pytest.raises(ValueError, match="Unknown method"):
+            faults.stress_inversion(method="yamaji")
+
+    @pytest.mark.parametrize("method", ["michael", "angelier"])
+    @pytest.mark.parametrize("faults", [[], [0], [0, 1], [0] * 10])
+    def test_stress_inversion_rank_deficient(self, method, faults):
+        base = [Fault(156, 75, 223, 55, 1), Fault(111, 30, 198, 2, 1)]
+        with pytest.raises(ValueError, match="rank"):
+            FaultSet([base[i] for i in faults]).stress_inversion(method=method)
+
+    def test_stress_inversion_angelier_needs_four_faults(self):
+        S = stress([[6, 1, 0.5], [1, 3, -0.8], [0.5, -0.8, 1]])
+        faults = FaultSet(
+            [S.fault(fol(a, d)) for a, d in ((10, 30), (130, 60), (250, 80))]
+        )
+        faults.stress_inversion()
+        with pytest.raises(ValueError, match="four different faults"):
+            faults.stress_inversion(method="angelier")
+
+    def test_stress_inversion_warns_on_clustered_faults(self):
+        S = stress([[6, 1, 0.5], [1, 3, -0.8], [0.5, -0.8, 1]])
+        faults = FaultSet(
+            [S.fault(fol(a, d)) for a in (100, 102, 104) for d in (50, 52)]
+        )
+        with pytest.warns(UserWarning, match="poorly"):
+            faults.stress_inversion()
+
+    def test_stress_inversion_bootstrap_skips_degenerate_samples(self):
+        np.random.seed(1)
+        S = stress([[6, 1, 0.5], [1, 3, -0.8], [0.5, -0.8, 1]])
+        faults = self._synthetic_faults(S, seed=2, n=4)
+        result = faults.stress_inversion(bootstrap=True, n=20)
+        assert len(result) == 20
 
     def test_copy(self):
         f = FaultSet([Fault(140, 30, 110, 26, -1)])

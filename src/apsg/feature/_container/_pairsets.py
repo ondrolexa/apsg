@@ -1,10 +1,13 @@
 """Sets of pairs (foliation + lineation) and faults."""
 
 import csv
+import warnings
 from itertools import combinations
 from os.path import basename
 
 import numpy as np
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
 
 from apsg.config import apsg_conf
 from apsg.feature._container._base import (
@@ -335,15 +338,44 @@ def _michael_rows(normal):
     ]
 
 
-def _michael_inversion(faults):
-    """Linear inversion for the deviatoric stress tensor components."""
-    faults = list(faults)
+# condition number of Michael's system above which the data are considered
+# to constrain the tensor poorly: about 2-3 for ten or more randomly oriented
+# faults, above 10 when the fault normals cluster within a few degrees
+_POOR_CONDITION = 10
+
+
+def _michael_system(faults):
+    """Michael's linear system ``A x = d`` of a sequence of faults."""
     A = np.empty((3 * len(faults), 5))
     d = np.empty(3 * len(faults))
     for i, fault in enumerate(faults):
         A[3 * i : 3 * i + 3] = _michael_rows(fault.fvec._coords)
         d[3 * i : 3 * i + 3] = fault.lvec._coords
+    return A, d
 
+
+def _inversion_problem(faults, method):
+    """Why the faults cannot determine a stress tensor, or ``None``."""
+    A, _ = _michael_system(faults)
+    rank = np.linalg.matrix_rank(A) if len(faults) else 0
+    if rank < 5:
+        return (
+            f"the fault data have rank {rank}, 5 is needed (at least three "
+            "faults of sufficiently different orientation)"
+        )
+    if method == "angelier":
+        # one equation per distinct fault and four unknowns; n l' does not
+        # change when the normal and the slip vector are both reversed
+        axes = [np.outer(f.fvec._coords, f.lvec._coords).ravel() for f in faults]
+        distinct = len(np.unique(np.round(axes, 6), axis=0))
+        if distinct < 4:
+            return f"at least four different faults are needed, got {distinct}"
+    return None
+
+
+def _michael_inversion(faults):
+    """Linear inversion for the deviatoric stress tensor components."""
+    A, d = _michael_system(faults)
     x, _, _, _ = np.linalg.lstsq(A, d, rcond=None)
     s11, s12, s13, s22, s23 = x
     s33 = -(s11 + s22)
@@ -353,6 +385,84 @@ def _michael_inversion(faults):
     # in Stress3.fault, lvec = -tau(fvec)), so the solution is minus the
     # tension-positive tensor, whatever stress_convention is active.
     return Stress3._from_canonical(-solution)
+
+
+def _reduced_stress(rotvecs, ratios):
+    """Compression positive reduced tensors with principal values (1, R, 0).
+
+    `rotvecs` is (M, 3) and `ratios` (M,); the columns of each rotation are the
+    directions of sigma1, sigma2 and sigma3.
+    """
+    R = Rotation.from_rotvec(rotvecs).as_matrix()
+    values = np.zeros((len(R), 3))
+    values[:, 0] = 1
+    values[:, 1] = ratios
+    return (R * values[:, None, :]) @ R.transpose(0, 2, 1)
+
+
+def _slip_residuals(tensors, normals, slips):
+    """Predicted minus observed unit slip vectors, shape (M, N, 3).
+
+    The squared length of a residual is 4 sin^2(alpha / 2) of the angle alpha
+    between the two.
+    """
+    traction = np.einsum("mij,nj->mni", tensors, normals)
+    normal_part = np.einsum("mni,ni->mn", traction, normals)
+    shear = traction - normal_part[..., None] * normals
+    length = np.linalg.norm(shear, axis=2, keepdims=True)
+    return shear / np.maximum(length, 1e-12) - slips
+
+
+def _angelier_inversion(faults, n_orientations=1000, n_starts=12):
+    """Search for the reduced tensor with the least slip-shear misfit."""
+    normals = np.array([f.fvec._coords for f in faults], dtype=float)
+    slips = np.array([f.lvec._coords for f in faults], dtype=float)
+
+    # coarse search over uniformly distributed orientations and stress ratios,
+    # seeded so that the same data always give the same result
+    q = np.random.default_rng(0).standard_normal((n_orientations, 4))
+    rotvecs = Rotation.from_quat(q).as_rotvec()
+    ratios = np.linspace(0.05, 0.95, 10)
+    rotvecs = np.repeat(rotvecs, len(ratios), axis=0)
+    ratios = np.tile(ratios, n_orientations)
+    misfit = np.concatenate(
+        [
+            (
+                _slip_residuals(
+                    _reduced_stress(rotvecs[i : i + 1000], ratios[i : i + 1000]),
+                    normals,
+                    slips,
+                )
+                ** 2
+            ).sum(axis=(1, 2))
+            for i in range(0, len(ratios), 1000)
+        ]
+    )
+
+    def residuals(x):
+        return _slip_residuals(
+            _reduced_stress(x[None, :3], x[3:]), normals, slips
+        ).ravel()
+
+    # the misfit has several minima, so refine the best few starting points
+    best = min(
+        (
+            least_squares(
+                residuals,
+                np.append(rotvecs[i], ratios[i]),
+                bounds=([-np.inf] * 3 + [0], [np.inf] * 3 + [1]),
+            )
+            for i in np.argsort(misfit)[:n_starts]
+        ),
+        key=lambda fit: fit.cost,
+    )
+    C = _reduced_stress(best.x[None, :3], best.x[3:])[0]
+    # the predicted slip is the shear of the compression positive tensor on
+    # fvec, so the mechanical (tension positive) deviator is its negative
+    return Stress3._from_canonical(np.trace(C) / 3 * np.eye(3) - C)
+
+
+_INVERSIONS = {"michael": _michael_inversion, "angelier": _angelier_inversion}
 
 
 class FaultSet(PairSet):
@@ -547,45 +657,86 @@ class FaultSet(PairSet):
             name=name,
         )
 
-    def stress_inversion(self, bootstrap=False, n=100):
+    def stress_inversion(self, bootstrap=False, n=100, method="michael"):
         """Stress inversion from fault-slip data.
 
-        The 4-D inversion method developed by Michael (1984) is a classic approach
-        in structural geology. It determines the orientation of the principal stress
-        axes (σ1, σ2, σ3) and the stress ratio R by assuming that the slip on a fault
-        occurs in the direction of the maximum resolved shear stress.
+        Both methods assume that one homogeneous stress tensor explains all the
+        faults and that each slip vector is parallel to the shear traction
+        resolved on its fault plane. Fault-slip data determine only the
+        orientations of the principal stresses (σ1, σ2, σ3) and the stress
+        ratio R, so the result is a trace-free (deviatoric) tensor whose
+        absolute magnitudes have no meaning.
 
-        Assumptions of the method:
+        `method="michael"` is the linear inversion of Michael (1984). It also
+        assumes that the shear traction has the same magnitude on every fault,
+        which turns the problem into a linear least-squares one (three
+        equations per fault, five unknowns, σ33 = -(σ11 + σ22)). It is fast,
+        but it is biased when that assumption does not hold.
 
-        - one homogeneous stress tensor explains all the faults;
-        - each slip vector is parallel to the shear traction resolved on its
-          fault plane;
-        - the shear traction has the same magnitude on every fault, which
-          turns the problem into a linear least-squares one (each fault
-          gives three equations, one per component of the unit slip vector);
-        - the isotropic part of the tensor cannot be resolved, so the result
-          is the trace-free (deviatoric) tensor with five unknowns
-          (σ33 = -(σ11 + σ22)), and only the principal axes and R are
-          meaningful, not the absolute magnitudes.
+        `method="angelier"` searches the three orientation angles and R for the
+        least sum of sin²(α/2), where α is the angle between the observed slip
+        and the predicted shear traction (the function S2 of Angelier, 1984).
+        It uses the sense of slip and assumes nothing about shear magnitudes.
+        The result is scaled to σ1 - σ3 = 1.
 
         Args:
-            bootstrap (bool): When True return set of stress tensors.
+            bootstrap (bool): When True return set of stress tensors. Resamples
+                which cannot determine a tensor are drawn again.
             n (int): number of bootstrapped samples. Default 100.
+            method (str): "michael" (default) or "angelier".
 
         Returns:
-            Stress3: Stress inversion from fault-slip data.
+            Stress3: Stress inversion from fault-slip data, or a ``Stress3Set``
+                when `bootstrap` is True.
+
+        Raises:
+            ValueError: When `method` is unknown or the data cannot determine
+                a tensor: the linear system has rank below 5 or, for
+                "angelier", there are fewer than four different faults.
+
+        Warns:
+            UserWarning: When the fault orientations constrain the tensor
+                poorly (badly conditioned linear system).
 
         References:
             Michael, A.J. (1984). Determination of stress from slip data:
                 faults and folds. Journal of Geophysical Research 89(B13),
                 11517-11526.
+            Angelier, J. (1984). Tectonic analysis of fault slip data sets.
+                Journal of Geophysical Research 89(B7), 5835-5848.
         """
 
+        if method not in _INVERSIONS:
+            raise ValueError(
+                f"Unknown method {method!r}, expected 'michael' or 'angelier'"
+            )
+        faults = list(self)
+        problem = _inversion_problem(faults, method)
+        if problem is not None:
+            raise ValueError(f"Stress inversion is not possible: {problem}")
+        condition = np.linalg.cond(_michael_system(faults)[0])
+        if condition > _POOR_CONDITION:
+            warnings.warn(
+                "The fault orientations constrain the stress tensor poorly "
+                f"(condition number {condition:.0f}), the result is unreliable.",
+                UserWarning,
+                stacklevel=2,
+            )
+        invert = _INVERSIONS[method]
         if not bootstrap:
-            return _michael_inversion(self)
-        return Stress3Set(
-            [_michael_inversion(sample) for sample in self.bootstrap(n=n)]
-        )
+            return invert(faults)
+        results = []
+        for _ in range(100 * n):
+            if len(results) == n:
+                break
+            sample = list(next(self.bootstrap(n=1)))
+            if _inversion_problem(sample, method) is None:
+                results.append(invert(sample))
+        if len(results) < n:
+            raise ValueError(
+                "Too few bootstrap samples can determine a stress tensor, add more data"
+            )
+        return Stress3Set(results)
 
     def angular_misfit(self, sigma):
         """Angular misfit (°) between observed slip and predicted shear-traction direction.

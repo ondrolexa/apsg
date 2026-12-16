@@ -1139,6 +1139,17 @@ class TestStress3:
         t = S.slip_tendency(Foliation(160, 30), fp=2)
         assert isinstance(t, float)
 
+    @pytest.mark.parametrize("convention", ["geological", "mechanical"])
+    def test_slip_tendency_of_tensile_plane_is_nan(self, convention):
+        sign = 1 if convention == "geological" else -1
+        with apsg_conf_context(stress_convention=convention):
+            S = Stress3(np.diag([3, 2, 1]) * sign)
+            plane = Foliation(40, 50)
+            assert S.slip_tendency(plane) > 0
+            for fp in (10, S.normal_stress(plane) * sign):
+                assert np.isnan(S.slip_tendency(plane, fp=fp))
+                assert np.isnan(S.slip_tendency(plane, fp=fp, log=True))
+
     def test_dilation_tendency(self):
         S = Stress3.from_comp(xx=5, yy=2, zz=-10, xy=1)
         t = S.dilation_tendency(Foliation(160, 30))
@@ -1543,7 +1554,10 @@ class TestStressConvention:
         ref_normal = geo.normal_stress(n)
         ref_cauchy = np.asarray(geo.cauchy(n))
         ref_shear = geo.shear_stress(n)
-        ref_slip = geo.slip_tendency(n)
+        # n is in tension under this state (nan), m in compression
+        m = Foliation(90, 80)
+        ref_slip = [geo.slip_tendency(n), geo.slip_tendency(m)]
+        assert np.isnan(ref_slip[0]) and ref_slip[1] > 0
         ref_dilation = geo.dilation_tendency(n)
         ref_fault = str(geo.fault(n))
         ref_sigma1dir = np.asarray(geo.sigma1dir)
@@ -1557,7 +1571,9 @@ class TestStressConvention:
             assert math.isclose(S.normal_stress(n), f * ref_normal, abs_tol=1e-9)
             np.testing.assert_allclose(np.asarray(S.cauchy(n)), ref_cauchy)
             assert math.isclose(S.shear_stress(n), ref_shear)
-            assert math.isclose(S.slip_tendency(n), ref_slip)
+            np.testing.assert_allclose(
+                [S.slip_tendency(n), S.slip_tendency(m)], ref_slip
+            )
             assert math.isclose(S.dilation_tendency(n), ref_dilation)
             assert str(S.fault(n)) == ref_fault
             assert abs(np.dot(np.asarray(S.sigma1dir), ref_sigma1dir)) > 0.999
