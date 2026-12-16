@@ -1,97 +1,179 @@
 ---
 hide:
   - navigation
+  - toc
 ---
 
-# Welcome to APSG
+<div class="ag-home" markdown>
 
-![APSG logo](images/apsg_banner_light.svg#only-light){ width="300" }
-![APSG logo](images/apsg_banner_dark.svg#only-dark){ width="300" }
+<div class="ag-hero" markdown>
 
-**APSG** brings the essential analytical toolkit of structural geology
-directly into Python. From processing raw field measurements and
-performing directional statistics to simplified stress and strain
-tensor analysis and creating publication-ready stereonets and fabric
-diagrams, APSG handles the underlying mathematics while keeping every
-step transparent, documented, and reproducible. It provides an intuitive
-pythonic bridge between field observations, quantitative analysis, and
-tectonic interpretation — all seamlessly integrated into your Jupyter notebook.
-{ .lead }
+<div class="ag-hero-text" markdown>
 
-<div class="grid cards" markdown>
+# APSG { .ag-title }
 
--   :material-compass-outline:{ .lg .middle } __Structural features__
+![APSG](images/apsg_banner_light.svg#only-light){ .ag-banner }
+![APSG](images/apsg_banner_dark.svg#only-dark){ .ag-banner }
 
-    ---
+From field notebook to stereonet.
+{ .ag-headline }
 
-    Lineations, foliations, faults, pairs, cones and arcs behave like
-    proper geological objects, with degree-based angles and RHR/dip-direction
-    notation built in.
+APSG reads the measurements you take in the field and in the lab, treats them as
+geological objects rather than columns of numbers, and provides the statistics,
+tensor algebra and plots used to interpret them.
+{ .ag-intro }
 
--   :material-layers-triple-outline:{ .lg .middle } __Feature sets__
+[Get started](getting-started/index.md){ .md-button .md-button--primary }
+[Tutorials](tutorials/index.md){ .md-button }
+{ .ag-actions }
 
-    ---
-
-    Group any feature into a set for vectorized statistics, filtering,
-    rotation and resampling — no manual loops over measurements.
-
--   :material-chart-scatter-plot:{ .lg .middle } __Tensors & fabric analysis__
-
-    ---
-
-    Deformation gradients, orientation and stress tensors, with
-    Vollmer, Ramsay, Flinn and Hsu fabric plots ready to go.
-
--   :material-circle-slice-8:{ .lg .middle } __Stereonets & rose diagrams__
-
-    ---
-
-    Publication-ready equal-area/equal-angle stereonets, contouring and
-    rose diagrams, styled through a single configuration object.
-
--   :material-table:{ .lg .middle } __Pandas integration__
-
-    ---
-
-    APSG features live directly inside a `DataFrame` column via a
-    pandas extension type, so your existing pandas workflow just works.
-
--   :material-database-outline:{ .lg .middle } __Database support__
-
-    ---
-
-    Read and write field data from legacy PySDB `.sdb` files or a
-    remote websdb project with the same feature-based API.
+`pip install apsg`
+{ .ag-install }
 
 </div>
 
-## Usage
+<div class="ag-hero-code" data-md-color-scheme="slate" markdown>
 
-To use APSG in a project:
-
-```python
-import apsg
-```
-
-To use APSG interactively it is easier to import into current namespace:
-
+<!-- no-output -->
 ```python
 from apsg import *
-```
+from apsg import data
 
-A quick stereonet of random Fisher-distributed foliations:
+fold = data.load("fold_data")
+beds, hinges = fold["bedding"], fold["lineations"]
 
-```python
-from apsg import *
+# pole to the girdle of the bedding poles
+axis = lin(beds.ortensor().V3)
 
-f = folset.random_fisher(mean=fol(130, 60))
 s = StereoNet()
-s.great_circle(f)
-s.point(f)
-s.contour(f)
+s.contour(beds, cmap="Blues")
+s.point(beds, color="k", label="bedding")
+s.point(hinges, marker="^", label="hinges")
+s.great_circle(fol(axis), color="C3")
+s.point(axis, marker="*", color="C3", label="fold axis")
 s.show()
 ```
 
-[Install APSG](installation.md){ .md-button .md-button--primary }
-[Tutorials](tutorials/index.md){ .md-button }
-[API reference](api/index.md){ .md-button }
+</div>
+
+</div>
+
+## A few things it draws { .ag-rule }
+
+<div class="ag-plate" markdown>
+
+<figure markdown>
+<!-- exec
+s = StereoNet(figsize=(4, 4))
+s.contour(beds, cmap="Blues", levels=8, colorbar=False)
+s.point(beds, ms=3, color="k")
+s.point(hinges, marker="^", ms=5, color="C1")
+s.great_circle(fol(axis), color="C3", lw=2)
+s.point(axis, marker="*", ms=16, color="C3")
+s.show()
+-->
+
+<!-- output -->
+
+![Figure 1](images/tutorials/home-1.png)
+<!-- /output -->
+<figcaption markdown="span">**Fold analysis.** Contoured bedding poles, hinges and
+the fold axis. [Stereonet](tutorials/stereonet.md)</figcaption>
+</figure>
+
+<figure markdown>
+<!-- exec
+faults = data.load("faults")
+s = StereoNet(figsize=(4, 4))
+s.dihedra(faults)
+s.hoeppner(faults, color="k")
+s.show()
+-->
+
+<!-- output -->
+
+![Figure 2](images/tutorials/home-2.png)
+<!-- /output -->
+<figcaption markdown="span">**Fault slip.** Right dihedra with a Hoeppner plot of
+94 faults. [Stereonet](tutorials/stereonet.md)</figcaption>
+</figure>
+
+<figure markdown>
+<!-- exec
+lines = (
+    linset.random_fisher(70, mean=lin(40, 25), kappa=30)
+    + linset.random_fisher(60, mean=lin(150, 50), kappa=30)
+    + linset.random_fisher(50, mean=lin(270, 15), kappa=25)
+)
+mixture = lines.fit_mixture(3)
+labels = mixture.labels(lines)
+s = StereoNet(figsize=(4, 4))
+s.density(mixture, cmap="Greys", colorbar=False)
+for i, color in enumerate(["C0", "C1", "C3"]):
+    s.point(lines[labels == i], color=color, ms=4)
+s.show()
+-->
+
+<!-- output -->
+
+![Figure 3](images/tutorials/home-3.png)
+<!-- /output -->
+<figcaption markdown="span">**Clustering.** A Bingham mixture fitted to three sets
+of lineations. [Distributions](tutorials/distributions.md)</figcaption>
+</figure>
+
+<figure markdown>
+<!-- exec
+ellipsoids = data.load("ams_sites")
+s = StereoNet(figsize=(4, 4))
+for i, (color, marker) in enumerate([("C3", "s"), ("C2", "^"), ("C0", "o")]):
+    axes = linset([lin(e.eigenvectors()[i]) for e in ellipsoids])
+    s.point(axes, color=color, marker=marker, ms=5)
+s.confidence(ellipsoids, color="k", ls="-", lw=1.5)
+s.show()
+-->
+
+<!-- output -->
+
+![Figure 4](images/tutorials/home-4.png)
+<!-- /output -->
+<figcaption markdown="span">**Tensor statistics.** Principal axes of 20 ellipsoids
+with Jelínek confidence ellipses. [Tensors](tutorials/tensors.md)</figcaption>
+</figure>
+
+</div>
+
+## What is inside { .ag-rule }
+
+Features and feature sets
+:   Vectors, lineations, foliations, pairs, faults, cones and arcs, with
+    dip-direction, right-hand-rule or quadrant notation.
+
+Tensors
+:   Deformation and velocity gradients, stress, strain ellipsoids, orientation tensors.
+
+Statistics
+:   Distributions on the circle, sphere and rotations, hypothesis tests,
+    confidence regions, mixtures and clustering.
+
+Plots
+:   Stereonets (equal area and equal angle), rose diagrams, Vollmer, Ramsay,
+    Flinn and Hsu fabric plots.
+
+Paleomagnetism and AMS
+:   Demagnetization data, component analysis, fold and reversal tests,
+    anisotropy of magnetic susceptibility.
+
+Data
+:   pandas columns of features, PySDB files, websdb projects, instrument file
+    readers and example datasets.
+
+## Where next { .ag-rule }
+
+New here? [Getting started](getting-started/index.md) takes you from installation
+to a first stereonet. The [tutorials](tutorials/index.md) work through one topic at
+a time. [Design](design/index.md) explains how the package is organised,
+[Theory](theory/index.md) what it calculates and on which assumptions, and the
+[API reference](api/index.md) lists every class and method.
+
+</div>

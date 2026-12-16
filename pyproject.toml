@@ -21,12 +21,13 @@ dependencies = ["numpy", "matplotlib>=3.9", "scipy", "sqlalchemy", "pandas", "py
 lab = ["jupyterlab", "openpyxl"]
 tests = ["pytest", "pytest-cov", "pytest-xdist"]
 docs = [
-    "mkdocs>=1.6",
-    "mkdocs-material>=9.6",
+    # MkDocs NG: the maintained MkDocs 1.x fork (https://mkdocs-ng.org). Plugins
+    # declare upstream mkdocs/mkdocs-material; the NG import hooks take
+    # precedence, and [tool.uv] below keeps upstream mkdocs out entirely
+    "mkdocs-ng>=1.11,<2",
+    "mkdocs-ng-material>=9.8",
     "mkdocstrings[python]>=0.29",
-    "mkdocs-jupyter>=0.25",
     "pymdown-extensions",
-    "ipykernel",
 ]
 dev = ["apsg[lab,tests,docs]", "ruff"]
 
@@ -54,6 +55,11 @@ version = { attr = "apsg.__version__" }
 # parallel by default (pytest-xdist); use `-p no:xdist` or `-n0` to fall back to a single
 # process for interactive debugging (--pdb, -s with breakpoints don't work under a worker)
 addopts = ["-n", "auto"]
+
+[tool.uv]
+# MkDocs NG replaces upstream mkdocs, which plugins still list as a dependency
+# (https://mkdocs-ng.org/user-guide/migrating/)
+override-dependencies = ["mkdocs; sys_platform == 'never'"]
 
 [tool.ruff]
 line-length = 88

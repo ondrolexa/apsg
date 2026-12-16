@@ -34,7 +34,7 @@ s.show()
 
 `StereoNet` supports both equal-area (Schmidt, default) and equal-angle (Wulff) projections,
 lower and upper hemisphere, and rotating the whole net independently of the plotted data.
-See the [stereonet tutorial](https://apsg.readthedocs.io/en/stable/notebooks/03_apsg_stereonet/) for examples.
+See the [stereonet tutorial](https://apsg.readthedocs.io/en/stable/tutorials/stereonet/) for examples.
 
 ## Requirements
 

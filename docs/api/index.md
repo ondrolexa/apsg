@@ -3,6 +3,24 @@
 APSG is organized in layered subpackages. Most user code imports everything from the
 top-level namespace with `from apsg import *`, which re-exports the public classes
 listed on the module pages below under their own names and under short aliases.
+Members of each class are listed alphabetically.
+
+!!! tip "Looking for how things fit together?"
+    This section answers "what are the arguments of X?". To find out which class
+    you need, see the [tutorials](../tutorials/index.md); for the architecture,
+    [Design](../design/index.md); for equations and assumptions,
+    [Theory](../theory/index.md).
+
+## Which class?
+
+| I have… | Use |
+|---|---|
+| a lineation, foliation, fault | `lin`, `fol`, `fault` and their sets |
+| many measurements to average or test | a feature set: `ortensor()`, `fit()`, `uniformity_test()` |
+| a strain, stress or flow | `defgrad`, `ellipsoid`, `stress`, `velgrad` |
+| something to draw | `StereoNet`, `RosePlot`, fabric plots |
+| columns of a DataFrame | [`apsg.pandas`](pandas.md) |
+| demagnetization or susceptibility data | [`apsg.paleomag`](paleomag.md), [`apsg.ams`](ams.md) |
 
 | Module | Contents |
 |----|----|

@@ -1,18 +1,24 @@
 # Tutorials
 
-The tutorials are Jupyter notebooks, executed when the documentation is built, so
-every output shown matches the current version of APSG. Each page has a download
-button to get the notebook and run it yourself.
+Hands-on pages that work through one topic at a time. Every output and figure is
+produced by running the code shown, so it matches the current version of APSG.
+They concentrate on *how*; the *why* is in [Theory](../theory/index.md) and
+[Design](../design/index.md).
+
+New to APSG? Read the [Quickstart](../getting-started/quickstart.md), then
+Basics and Stereonet. After that, take what your data need.
 
 | Tutorial | Topics |
 |----|----|
-| [Basics](../notebooks/01_apsg_basics.ipynb) | vectors, lineations, foliations, pairs, faults, cones and feature sets |
-| [Tensors](../notebooks/02_apsg_tensors.ipynb) | deformation and velocity gradients, stress, ellipsoids, orientation tensors |
-| [Stereonet](../notebooks/03_apsg_stereonet.ipynb) | `StereoNet`, contouring, hemispheres, rotations and styling |
-| [Distributions](../notebooks/04_apsg_distributions.ipynb) | fitting, sampling and comparing Fisher, Kent, Watson, Bingham, von Mises and Lisle distributions, Bingham mixtures and Terzaghi weights |
-| [Fabric plots](../notebooks/05_apsg_fabricplots.ipynb) | Vollmer, Ramsay, Flinn and Hsu plots |
-| [Pandas](../notebooks/06_apsg_pandas.ipynb) | APSG features in `DataFrame` columns |
-| [Database](../notebooks/07_apsg_database.ipynb) | reading and writing PySDB databases |
-| [Paleomagnetism](../notebooks/08_apsg_paleomag.ipynb) | artificial demagnetization data: specimens, components (manual and automatic), great circles, site means, fold and reversal tests, VGP and inclination-only data |
-| [AMS](../notebooks/09_apsg_ams.ipynb) | anisotropy of magnetic susceptibility: specimens and sites, coordinate systems, group statistics, grain models of magnetic fabrics |
-| [Various](../notebooks/10_apsg_various.ipynb) | configuration tricks with `apsg_conf`, stress inversion, `ClusterSet` and `cluster_bingham` |
+| [Basics](basics.md) | vectors, lineations, foliations, pairs, faults, cones and feature sets |
+| [Tensors](tensors.md) | deformation and velocity gradients, stress, ellipsoids, orientation tensors |
+| [Stereonet](stereonet.md) | `StereoNet`, contouring, hemispheres, rotations and styling |
+| [Distributions](distributions.md) | fitting, sampling and comparing distributions, mixtures and Terzaghi weights |
+| [Fabric plots](fabric-plots.md) | Vollmer, Ramsay, Flinn and Hsu plots |
+| [Pandas](pandas.md) | APSG features in `DataFrame` columns |
+| [Database](database.md) | reading and writing PySDB databases |
+| [Paleomagnetism](paleomagnetism.md) | specimens, components, site means, fold and reversal tests, poles |
+| [AMS](ams.md) | specimens and sites, group statistics, grain models of magnetic fabrics |
+| [Configuration and more](configuration-and-more.md) | `apsg_conf`, stress inversion, clustering |
+
+The data are bundled with the package, see [Example data](../getting-started/data.md).

@@ -49,6 +49,10 @@ theme:
 extra_css:
   - stylesheets/extra.css
 
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
 extra:
   social:
     - icon: fontawesome/brands/github
@@ -75,21 +79,18 @@ markdown_extensions:
   - pymdownx.inlinehilite
   - pymdownx.snippets:
       check_paths: true
-  - pymdownx.superfences
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.tabbed:
       alternate_style: true
 
 plugins:
   - search
-  - mkdocs-jupyter:
-      include: ["notebooks/*.ipynb"]
-      ignore: ["*.md"]
-      execute: true
-      cache: false  # key ignores apsg itself, so outputs would go stale
-      allow_errors: false
-      include_source: true
-      ignore_h1_titles: true
-      theme: auto
   - mkdocstrings:
       handlers:
         python:
@@ -109,7 +110,7 @@ plugins:
               warn_missing_types: false
               warn_unknown_params: false
             docstring_section_style: table
-            members_order: source
+            members_order: alphabetical
             merge_init_into_class: true
             filters: ["!^_"]
             heading_level: 4
@@ -129,25 +130,46 @@ validation:
     anchors: warn
     unrecognized_links: warn
 
-exclude_docs: |
-  notebooks/rerender_notebooks.sh
-
 nav:
   - Home: index.md
-  - Installation: installation.md
+  - Getting started:
+      - getting-started/index.md
+      - Quickstart: getting-started/quickstart.md
+      - Core concepts: getting-started/concepts.md
+      - Example data: getting-started/data.md
+      - Installation: installation.md
+  - Design:
+      - design/index.md
+      - Features and sets: design/features.md
+      - Tensors: design/tensors.md
+      - Distributions and statistics: design/distributions.md
+      - Plotting and configuration: design/plotting.md
+      - Data, pandas and databases: design/data.md
+      - Paleomagnetism and AMS: design/paleomag-ams.md
+  - Theory:
+      - theory/index.md
+      - Orientation data: theory/orientation-data.md
+      - Spherical statistics: theory/statistics.md
+      - Distributions: theory/distributions.md
+      - Hypothesis tests: theory/hypothesis-tests.md
+      - Fabric and eigenvalues: theory/fabric.md
+      - Deformation: theory/deformation.md
+      - Stress and fault slip: theory/stress.md
+      - Paleomagnetism: theory/paleomagnetism.md
+      - AMS: theory/ams.md
+      - References: theory/references.md
   - Tutorials:
       - tutorials/index.md
-      - Basics: notebooks/01_apsg_basics.ipynb
-      - Tensors: notebooks/02_apsg_tensors.ipynb
-      - Stereonet: notebooks/03_apsg_stereonet.ipynb
-      - Distributions: notebooks/04_apsg_distributions.ipynb
-      - Fabric plots: notebooks/05_apsg_fabricplots.ipynb
-      - Pandas: notebooks/06_apsg_pandas.ipynb
-      - Database: notebooks/07_apsg_database.ipynb
-      - Paleomagnetism: notebooks/08_apsg_paleomag.ipynb
-      - AMS: notebooks/09_apsg_ams.ipynb
-      - Various: notebooks/10_apsg_various.ipynb
-  - Distributions: distributions.md
+      - Basics: tutorials/basics.md
+      - Tensors: tutorials/tensors.md
+      - Stereonet: tutorials/stereonet.md
+      - Distributions: tutorials/distributions.md
+      - Fabric plots: tutorials/fabric-plots.md
+      - Pandas: tutorials/pandas.md
+      - Database: tutorials/database.md
+      - Paleomagnetism: tutorials/paleomagnetism.md
+      - AMS: tutorials/ams.md
+      - Configuration and more: tutorials/configuration-and-more.md
   - API reference:
       - api/index.md
       - feature: api/feature.md

@@ -10,6 +10,7 @@ a patch-level release can include breaking changes, marked below as **BREAKING**
 
 ### Added
 
+- New documentation: getting started guide, Design and Theory sections, and tutorials as plain pages instead of notebooks.
 - `FaultSet.stress_inversion(method="angelier")` searches the principal axes and stress ratio for the least misfit between observed slip and predicted shear direction (Angelier 1984). Unlike the default `"michael"`, it does not assume equal shear stress on all faults.
 
 ### Changed

@@ -14,12 +14,6 @@
   --md-typeset-a-color: #9fa8da;
 }
 
-/* Lead paragraph on the home page */
-.md-typeset .lead {
-  font-size: 1.1em;
-  line-height: 1.6;
-}
-
 /* Header logo is a full-colour stereonet, give it a light disc behind */
 .md-header__button.md-logo img {
   height: 1.8rem;
@@ -41,4 +35,175 @@
 /* Long config tables scroll horizontally instead of squeezing */
 .md-typeset__table {
   min-width: 100%;
+}
+
+/* Tutorial outputs: ``` { .text .output } blocks written by scripts/render_tutorials.py */
+.md-typeset .output.highlight pre {
+  border-left: 3px solid var(--md-primary-fg-color--light);
+}
+
+/* Figures are drawn on white, keep them readable in the dark scheme */
+.md-typeset img[src*="images/tutorials/"] {
+  display: block;
+  margin: 1em auto;
+  background: #fff;
+}
+
+/* Home page: every class is prefixed ag- and only used in index.md */
+.md-typeset .ag-title {
+  position: absolute;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.md-typeset .ag-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  gap: 2.5rem;
+  align-items: center;
+  padding: 2.5rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 1rem;
+  background:
+    radial-gradient(circle at 0% 0%, rgb(92 107 192 / 18%), transparent 55%),
+    radial-gradient(circle at 100% 100%, rgb(38 166 154 / 14%), transparent 55%);
+}
+
+.md-typeset .ag-banner {
+  width: 15rem;
+  max-width: 100%;
+}
+
+.md-typeset .ag-headline {
+  text-wrap: balance;
+  margin: 1.2rem 0 0.6rem;
+  font-size: 1.9rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.md-typeset .ag-intro {
+  font-size: 0.85rem;
+  line-height: 1.7;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .ag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.md-typeset .ag-actions .md-button {
+  border-radius: 2rem;
+}
+
+[data-md-color-scheme="slate"] .ag-actions .md-button:not(.md-button--primary) {
+  border-color: var(--md-accent-fg-color);
+  color: var(--md-accent-fg-color);
+}
+
+.md-typeset .ag-install {
+  margin-bottom: 0;
+}
+
+/* the code panel is a dark window in both colour schemes */
+.md-typeset .ag-hero-code {
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 0.8rem;
+  background: var(--md-code-bg-color);
+  box-shadow: 0 1.2rem 2.5rem rgb(20 24 60 / 30%);
+}
+
+.md-typeset .ag-hero-code::before {
+  content: "";
+  display: block;
+  width: 0.6rem;
+  height: 0.6rem;
+  margin: 0.8rem 0 0 1rem;
+  border-radius: 50%;
+  background: #ff5f57;
+  box-shadow: 1rem 0 #febc2e, 2rem 0 #28c840;
+}
+
+.md-typeset .ag-hero-code .highlight {
+  margin: 0;
+}
+
+.md-typeset .ag-hero-code pre > code {
+  font-size: 0.66rem;
+}
+
+.md-typeset h2.ag-rule {
+  margin-top: 3rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--md-default-fg-color--lightest);
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+.ag-plate {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.8rem;
+}
+
+.md-typeset .ag-plate figure {
+  display: flex;
+  flex-direction: column;
+  width: auto;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.8rem;
+  background: #fff;
+  transition: transform 0.2s, box-shadow 0.2s;
+}
+
+.md-typeset .ag-plate figure:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 0.6rem 1.4rem rgb(20 24 60 / 18%);
+}
+
+.md-typeset .ag-plate figure p {
+  margin: 0;
+  padding: 0.4rem;
+}
+
+.md-typeset .ag-plate img {
+  width: 100%;
+  margin: 0;
+}
+
+.md-typeset .ag-plate figcaption {
+  flex: 1;
+  max-width: none;
+  margin: 0;
+  padding: 0.7rem 0.8rem;
+  border-top: 1px solid var(--md-default-fg-color--lightest);
+  background: var(--md-default-bg-color);
+  font-size: 0.7rem;
+  font-style: normal;
+  text-align: left;
+  color: var(--md-default-fg-color--light);
+}
+
+@media screen and (max-width: 60em) {
+  .md-typeset .ag-hero {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.5rem;
+    padding: 1.2rem;
+  }
+
+  .ag-plate {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media screen and (max-width: 30em) {
+  .ag-plate {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

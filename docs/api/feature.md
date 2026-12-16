@@ -44,7 +44,7 @@ Analyze orientation data:
 ```
 
 Fit, compare and sample probability distributions of orientations (Fisher, Kent,
-ESAG, Watson, Bingham, ACG, von Mises, ...), see [Orientation distributions](../distributions.md):
+ESAG, Watson, Bingham, ACG, von Mises, ...), see [Orientation distributions](../theory/distributions.md):
 
 ```pycon
 >>> from apsg import dist_kent
@@ -124,7 +124,7 @@ of its principal axes, following the linear perturbation method of Jelínek (197
 >>> res["shape"]                               # Jelinek (1981) P, L, F, Pj, T, U
 ```
 
-Hypothesis tests return a `TestResult` (see [Orientation distributions](../distributions.md#hypothesis-tests)):
+Hypothesis tests return a `TestResult` (see [Orientation distributions](../theory/hypothesis-tests.md)):
 
 ```pycon
 >>> fols.uniformity_test().reject()           # Bingham test for axes
@@ -252,7 +252,7 @@ Single geological features. Vector and axial base classes are in [`apsg.math`](m
 
 ### Orientation distributions
 
-See [Orientation distributions](../distributions.md) for an overview.
+See [Orientation distributions](../theory/distributions.md) for an overview.
 
 ::: apsg.feature.OrientationDistribution
 

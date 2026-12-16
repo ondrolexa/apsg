@@ -30,13 +30,18 @@ uv run ruff format src/ tests/
 
 ## Building the documentation
 
-The documentation is built with [MkDocs](https://www.mkdocs.org/) and
-[Material for MkDocs](https://squidfunk.github.io/mkdocs-material/). Pages live in
-`docs/` as Markdown, the API reference is generated from docstrings by
-[mkdocstrings](https://mkdocstrings.github.io/), and the tutorial notebooks in
-`docs/notebooks/` are executed on every build, so commit them without outputs.
+The documentation is built with [MkDocs NG](https://mkdocs-ng.org/) and its
+Material theme. Pages live in `docs/` as Markdown, and the API reference is
+generated from docstrings by [mkdocstrings](https://mkdocstrings.github.io/).
+
+The outputs and figures of the tutorials, the quickstart and the home page are
+stored in the pages. After changing a code block, or code that changes what it
+prints or draws, regenerate and commit them:
 
 ```sh
+uv run python scripts/render_tutorials.py           # all pages
+uv run python scripts/render_tutorials.py tensors   # one page
+uv run python scripts/render_tutorials.py --check   # fail if outputs are stale
 uv run mkdocs serve            # live preview at http://127.0.0.1:8000
 uv run mkdocs build --strict   # full build into site/, warnings are errors
 ```
