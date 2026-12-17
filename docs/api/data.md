@@ -14,7 +14,7 @@ available after `pip install apsg` without paths or downloads.
 >>> data.tauxe_table_4_2()                   # dict: {"normal": ..., "reversed": ...}
 ```
 
-Three groups of data exist: the **tutorial data** of the notebooks, **published** short tables
+Three groups of data exist: the **tutorial data**, **published** short tables
 cited from textbooks and papers (Fisher 1953, Fisher, Lewis & Embleton 1987, Fisher 1993, Mardia &
 Jupp 2000, Tauxe 2003, Lisle 1989, ...), and **synthetic** data with known properties generated with
 fixed seeds (Fisher, Kent, Watson and uniform samples, a folded

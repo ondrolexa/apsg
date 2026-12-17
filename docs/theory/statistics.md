@@ -75,8 +75,36 @@ they are computed from the doubled angles, with angles halved:
 | `moment(p)`, `skewness()`, `kurtosis()` | trigonometric moments | MJ (2.4.2)-(2.4.13) |
 | `median()` | circular median | F93 sec. 2.3.2 |
 
+## Rose diagrams
+
+`RosePlot` shows circular data as a histogram on a circle. Some choices affect how
+it reads:
+
+- **Bars**: the number of data per bin (`bins`, default 36), or with
+  `density=True` the density, which integrates to 1 and makes sets of different
+  size comparable. Features are weighted by their magnitude.
+- **Axial data**: a `Direction` is an axis, so every datum is drawn in both
+  $\theta$ and $\theta+180^\circ$ and the diagram is symmetric (a semicircular rose
+  would carry the same information). The statistics of axial data, in contrast, use
+  doubled angles (see below). For vectors only the measured direction is drawn.
+- **Area or radius**: the eye reads the *area* of a petal, but a bar of length $r$
+  has area growing as $r^2$, which exaggerates the dominant bins. `scaled=True` plots
+  $r\propto\sqrt n$, the equal-area rose (Borradaile 2003, sec. 9.2), so that the area
+  is proportional to the value.
+- **Bin width and origin**: the shape of a histogram depends on both, and a
+  maximum can appear or vanish when the bins shift (Borradaile 2003, sec. 9.2).
+  Try several `bins` before interpreting a peak, or use `pdf()`.
+- **Smoothed density**: `pdf()` replaces the histogram by a von Mises kernel density
+  estimate, $\hat f(\theta)=\frac1n\sum_i w_i\,\frac{e^{\kappa\cos(\theta-\theta_i)}}{2\pi I_0(\kappa)}$
+  (`kappa`, default 250). A large $\kappa$ follows the data closely; a small one
+  smooths. The result does not depend on the bin origin. `density(dist)` draws a
+  fitted [distribution](distributions.md) in the same units.
+- **Mean and confidence**: `muci()` adds the mean direction and its confidence
+  interval, from Fisher's method or the bootstrap, weighted like the bars.
+
 ## References
 
+- Borradaile, G.J. (2003). *Statistics of Earth Science Data*. Springer.
 - Fisher, R.A. (1953). Dispersion on a sphere. *Proceedings of the Royal Society
   A* 217, 295–305.
 - Fisher, N.I. (1993). *Statistical Analysis of Circular Data*. Cambridge

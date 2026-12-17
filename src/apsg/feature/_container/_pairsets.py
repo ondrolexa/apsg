@@ -677,7 +677,11 @@ class FaultSet(PairSet):
         least sum of sin²(α/2), where α is the angle between the observed slip
         and the predicted shear traction (the function S2 of Angelier, 1984).
         It uses the sense of slip and assumes nothing about shear magnitudes.
-        The result is scaled to σ1 - σ3 = 1.
+        The result is scaled to σ1 - σ3 = 1. It takes about a second per
+        inversion, so a bootstrap of 100 samples takes tens of seconds.
+
+        The two methods agree for data one stress explains well, but can differ
+        strongly for data it fits poorly. Compare them with `angular_misfit`.
 
         Args:
             bootstrap (bool): When True return set of stress tensors. Resamples
@@ -696,7 +700,8 @@ class FaultSet(PairSet):
 
         Warns:
             UserWarning: When the fault orientations constrain the tensor
-                poorly (badly conditioned linear system).
+                poorly (badly conditioned linear system). The condition number
+                of Michael's system is used for both methods.
 
         References:
             Michael, A.J. (1984). Determination of stress from slip data:

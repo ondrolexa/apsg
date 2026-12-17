@@ -6,11 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Note: apsg's version numbers do not strictly follow [Semantic Versioning](https://semver.org/) --
 a patch-level release can include breaking changes, marked below as **BREAKING**.
 
-## [Unreleased]
+## [2.1.1] - 2026-12-17
 
 ### Added
 
-- New documentation: getting started guide, Design and Theory sections, and tutorials as plain pages instead of notebooks.
+- New documentation: getting started guide, Design and Theory sections, and tutorials as plain pages instead of notebooks. The Theory section now covers stress inversion, slip and dilation tendency, density contouring and rose diagrams.
 - `FaultSet.stress_inversion(method="angelier")` searches the principal axes and stress ratio for the least misfit between observed slip and predicted shear direction (Angelier 1984). Unlike the default `"michael"`, it does not assume equal shear stress on all faults.
 
 ### Changed
