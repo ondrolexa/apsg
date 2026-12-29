@@ -304,7 +304,12 @@ class Rotation3(DeformationGradient3):
         Returns:
             ndarray: rotation as quaternion.
         """
-        return Rotation.from_matrix(self).as_quat(canonical=True)
+        q = Rotation.from_matrix(self).as_quat(canonical=True)
+        if scalar_first:
+            # SciPy returns (x, y, z, w); reorder here rather than pass
+            # ``scalar_first`` on, which needs SciPy 1.14 or later.
+            q = np.roll(q, 1)
+        return q
 
     @classmethod
     def from_pair(cls, p):
@@ -569,6 +574,10 @@ class Rotation3(DeformationGradient3):
         Returns:
             Rotation3: ``Rotation3`` representing rotation of coordinates created from unit norm quaternion.
         """
+        quat = np.asarray(quat, dtype=float)
+        if scalar_first:
+            # SciPy reads (x, y, z, w), so move the scalar to the end
+            quat = np.roll(quat, -1)
         return cls(Rotation.from_quat(quat).as_matrix())
 
     @classmethod

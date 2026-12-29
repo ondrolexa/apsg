@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Note: apsg's version numbers do not strictly follow [Semantic Versioning](https://semver.org/) --
 a patch-level release can include breaking changes, marked below as **BREAKING**.
 
+## [Unreleased]
+
+### Fixed
+
+- `Rotation3.from_quat()` and `Rotation3.quat()` honour `scalar_first=True` and read or return `(w, x, y, z)` quaternions. The argument was ignored, so scalar-first quaternions were read as scalar-last.
+
 ## [2.1.1] - 2026-12-17
 
 ### Added
