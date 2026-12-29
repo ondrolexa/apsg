@@ -802,6 +802,15 @@ class TestRotation3:
         R = Rotation3.from_quat(q)
         assert isinstance(R, Rotation3)
 
+    def test_from_quat_scalar_first(self):
+        # (w, x, y, z) = (1, 0, 0, 0) is the identity, not 180 degrees about x
+        R = Rotation3.from_quat([1, 0, 0, 0], scalar_first=True)
+        assert np.allclose(R, np.eye(3))
+        q = [-0.11543715, 0.19994301, 0.39988603, 0.88701083]
+        R_last = Rotation3.from_quat(q)
+        R_first = Rotation3.from_quat([q[3], q[0], q[1], q[2]], scalar_first=True)
+        assert np.allclose(R_first, R_last)
+
     def test_from_euler(self):
         R = Rotation3.from_euler("zxz", [30, -64, 125])
         assert isinstance(R, Rotation3)
@@ -829,6 +838,14 @@ class TestRotation3:
         R = Rotation3.from_axisangle(Vector3(0, 0, 1), 45)
         q = R.quat()
         assert len(q) == 4
+
+    def test_quat_scalar_first(self):
+        R = Rotation3.from_axisangle(Vector3(0, 0, 1), 45)
+        q_last = R.quat()
+        q_first = R.quat(scalar_first=True)
+        assert q_first == pytest.approx(np.roll(q_last, 1))
+        assert Rotation3.from_quat(q_first, scalar_first=True) == R
+        assert np.allclose(Rotation3().quat(scalar_first=True), [1, 0, 0, 0])
 
     def test_is_rotation(self):
         R = Rotation3.from_axisangle(Vector3(0, 0, 1), 45)
